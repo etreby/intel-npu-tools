@@ -1,31 +1,49 @@
 """A control panel for exercising and configuring the whole toolkit.
 
-The two focused applications stay as they are: `intel-npu-speech` and
-`intel-npu-ocr` exist to do one thing quickly from a keyboard shortcut, and
-putting a tabbed window behind those shortcuts would make dictation slower for
-no benefit. This is the other shape — somewhere to try every feature, see what
-the NPU is actually doing, and change the settings that were previously
-environment variables only.
+The two focused applications stay separate: `intel-npu-speech` and
+`intel-npu-ocr` exist to do one thing quickly from a keyboard shortcut, and a
+navigation window behind those shortcuts would make dictation slower for no
+benefit. This is the other shape: somewhere to try every feature, see what the
+NPU is doing, and change the settings that used to be environment variables.
 
-Every operation that touches the NPU runs on a worker thread. Compiling a model
-takes seconds and transcription takes tenths of one, which is long enough that
-doing it on the Tk main loop would freeze the window mid-click.
+Layout: a sidebar of sections (Overview, Voice, Screen, Search, Settings), one
+page per section, and a status line with a busy indicator along the bottom.
+Every operation that touches the NPU runs through `TaskRunner`, off the GUI
+thread.
 """
 
-import json
-import os
-import queue
-import signal
-import subprocess
+from __future__ import annotations
+
+import html
+import sys
 import tempfile
-import threading
-import time
-import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QPlainTextEdit,
+    QProgressBar,
+    QScrollArea,
+    QStackedWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
 
 from . import config
-from .desktop import capture, clipboard_backends, copy_text, summary
+from .desktop import copy_text, summary
 from .paths import (
     DATA_DIR,
     DEFAULT_WHISPER_MODEL,
@@ -36,14 +54,12 @@ from .paths import (
     SEMANTIC_DB,
     WHISPER_MODEL,
 )
+from .ui import theme
+from .ui.recorder import Recorder, format_elapsed
+from .ui.tasks import TaskRunner
+from .ui.widgets import Badge, Card, Page, StatTile, button, label, row, set_primary
 
-
-BACKGROUND = "#181a1f"
-SURFACE = "#22252b"
-FOREGROUND = "#eef1f6"
-MUTED = "#9aa3b2"
-ACCENT = "#4c8dff"
-WARN = "#e0a33e"
+SECTIONS = ["Overview", "Voice", "Screen", "Search", "Settings"]
 
 
 def _model_choices() -> list[str]:
@@ -59,234 +75,397 @@ def _model_choices() -> list[str]:
     return found or [DEFAULT_WHISPER_MODEL]
 
 
-class Panel:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.recorder = None
-        self.audio_path = None
-        self.events: queue.Queue = queue.Queue()
-        root.title("Intel NPU Control Panel")
-        root.geometry("940x680")
-        root.minsize(760, 560)
-        root.configure(bg=BACKGROUND)
-        self._style()
+def _models() -> list[tuple[str, Path]]:
+    return [
+        ("Speech", WHISPER_MODEL),
+        ("Embedding", EMBEDDING_MODEL),
+        ("Reranker", RERANK_MODEL),
+        ("OCR", OCR_MODEL_DIR),
+    ]
 
-        outer = ttk.Frame(root, padding=(18, 14))
-        outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Intel NPU Control Panel", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="Exercise and configure every part of the toolkit on Intel AI Boost",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 12))
 
-        # The status line and its spinner are built before the tabs, because a
-        # tab may start work as soon as it is created and _run touches both.
-        self.status = tk.StringVar(value="Ready")
-        bar = ttk.Frame(outer)
-        self.busy = ttk.Progressbar(bar, mode="indeterminate", length=140)
+def _scroll(widget: QWidget) -> QScrollArea:
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setWidget(widget)
+    return area
 
-        self.tabs = ttk.Notebook(outer)
-        self.tabs.pack(fill="both", expand=True)
-        self._voice_tab()
-        self._screen_tab()
-        self._search_tab()
-        self._config_tab()
-        self._status_tab()
 
-        # Packed last so it settles beneath the notebook.
-        bar.pack(fill="x", pady=(10, 0))
-        ttk.Label(bar, textvariable=self.status, style="Muted.TLabel").pack(side="left")
+class Panel(QMainWindow):
+    def __init__(self, on_error=None):
+        super().__init__()
+        self.setWindowTitle("Intel NPU Control Panel")
+        self.resize(1060, 720)
+        self.setMinimumSize(860, 580)
+        self.tasks = TaskRunner(self, on_error)
+        self.recorder = Recorder("intel-npu-panel-")
+        self._status_message = "Ready"
 
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        self.root.after(80, self._drain)
+        root = QWidget()
+        root.setObjectName("root")
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        outer.addLayout(body, 1)
+        self.setCentralWidget(root)
+
+        body.addWidget(self._sidebar())
+        self.pages = QStackedWidget()
+        body.addWidget(self.pages, 1)
+        # Built before the pages: a page may start work while being built, and
+        # the runner's signals drive this bar.
+        outer.addWidget(self._status_bar())
+
+        self.pages.addWidget(_scroll(self._overview_page()))
+        self.pages.addWidget(self._voice_page())
+        self.pages.addWidget(self._screen_page())
+        self.pages.addWidget(self._search_page())
+        self.pages.addWidget(_scroll(self._settings_page()))
+        self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.nav.setCurrentRow(0)
+
+        for index in range(len(SECTIONS)):
+            QShortcut(QKeySequence(f"Ctrl+{index + 1}"), self, lambda i=index: self.nav.setCurrentRow(i))
+
+        self.refresh_overview()
 
     # ---------------------------------------------------------------- chrome
 
-    def _style(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure(".", background=BACKGROUND, foreground=FOREGROUND)
-        style.configure("TFrame", background=BACKGROUND)
-        style.configure("TLabel", background=BACKGROUND, foreground=FOREGROUND)
-        style.configure("Title.TLabel", font=("Sans", 17, "bold"))
-        style.configure("Heading.TLabel", font=("Sans", 11, "bold"))
-        style.configure("Muted.TLabel", foreground=MUTED)
-        style.configure("Warn.TLabel", foreground=WARN)
-        style.configure("TButton", padding=8)
-        style.configure("TCheckbutton", background=BACKGROUND, foreground=FOREGROUND)
-        style.map("TCheckbutton", background=[("active", BACKGROUND)])
-        style.configure("TNotebook", background=BACKGROUND, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(16, 8))
-        # A combobox draws its text through the "readonly" state rather than the
-        # base configuration, so styling only the base leaves the selected value
-        # in the theme's default grey-on-grey and effectively unreadable. The
-        # dropdown itself is a plain Tk listbox and takes its colours from the
-        # option database instead of from ttk at all.
-        style.configure(
-            "TCombobox",
-            fieldbackground=SURFACE,
-            background=SURFACE,
-            foreground=FOREGROUND,
-            arrowcolor=FOREGROUND,
-            bordercolor=MUTED,
-            lightcolor=SURFACE,
-            darkcolor=SURFACE,
-        )
-        # A readonly combobox renders its value as *selected* text, so when it
-        # takes focus the selection colours win over fieldbackground and the
-        # field flips to the theme's light default. Every focus state has to be
-        # pinned, not just "readonly", or the widget turns white on click.
-        style.map(
-            "TCombobox",
-            fieldbackground=[
-                ("readonly", "focus", SURFACE),
-                ("readonly", SURFACE),
-                ("disabled", BACKGROUND),
-            ],
-            foreground=[
-                ("readonly", "focus", FOREGROUND),
-                ("readonly", FOREGROUND),
-                ("disabled", MUTED),
-            ],
-            selectbackground=[("readonly", "focus", SURFACE), ("readonly", SURFACE)],
-            selectforeground=[("readonly", "focus", FOREGROUND), ("readonly", FOREGROUND)],
-            arrowcolor=[("readonly", FOREGROUND)],
-        )
-        self.root.option_add("*TCombobox*Listbox.background", SURFACE)
-        self.root.option_add("*TCombobox*Listbox.foreground", FOREGROUND)
-        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
-        self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
-        style.configure("TEntry", fieldbackground=SURFACE, foreground=FOREGROUND, insertcolor=FOREGROUND)
-        # The check indicator is a separate element; without this it stays the
-        # theme's light grey and reads as an unchecked box even when ticked.
-        style.configure("TCheckbutton", indicatorcolor=SURFACE, focuscolor=BACKGROUND)
-        style.map(
-            "TCheckbutton",
-            indicatorcolor=[("selected", ACCENT), ("!selected", SURFACE)],
-            foreground=[("disabled", MUTED)],
-        )
+    def _sidebar(self) -> QWidget:
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(210)
+        layout = QVBoxLayout(side)
+        layout.setContentsMargins(14, 20, 14, 16)
+        layout.setSpacing(4)
+        layout.addWidget(label("Intel NPU", "brand"))
+        layout.addWidget(label("Intel AI Boost toolkit", "brandSub"))
+        layout.addSpacing(18)
+        self.nav = QListWidget()
+        self.nav.setObjectName("nav")
+        self.nav.setCursor(Qt.CursorShape.PointingHandCursor)
+        for name in SECTIONS:
+            item = QListWidgetItem(name)
+            item.setSizeHint(QSize(0, 38))
+            self.nav.addItem(item)
+        layout.addWidget(self.nav, 1)
+        self.npu_badge = Badge("Checking…", "neutral")
+        layout.addWidget(self.npu_badge, 0, Qt.AlignmentFlag.AlignLeft)
+        return side
 
-    def _text(self, parent, height=12) -> tk.Text:
-        widget = tk.Text(
-            parent,
-            wrap="word",
-            height=height,
-            font=("Monospace", 10),
-            bg=SURFACE,
-            fg=FOREGROUND,
-            insertbackground="white",
-            relief="flat",
-            padx=10,
-            pady=8,
-        )
-        widget.pack(fill="both", expand=True, pady=(8, 0))
-        return widget
+    def _status_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("statusBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(16, 6, 16, 6)
+        self.status_label = label("Ready", "statusText")
+        layout.addWidget(self.status_label, 1)
+        self.busy = QProgressBar()
+        self.busy.setRange(0, 0)
+        self.busy.setFixedWidth(140)
+        self.busy.setTextVisible(False)
+        self.busy.hide()
+        layout.addWidget(self.busy)
+        self.tasks.started.connect(self._task_started)
+        self.tasks.finished.connect(self._task_finished)
+        return bar
 
-    def _tab(self, title: str) -> ttk.Frame:
-        frame = ttk.Frame(self.tabs, padding=16)
-        self.tabs.add(frame, text=title)
-        return frame
+    def status(self) -> str:
+        return self._status_message
 
-    # ------------------------------------------------------------- threading
+    def set_status(self, message: str) -> None:
+        self._status_message = message
+        self.status_label.setText(message)
 
-    def _run(self, description: str, work, done=None, always=None):
-        """Run work off the main loop and deliver its result back on it.
+    def _task_started(self, description: str):
+        self.set_status(f"{description}…")
+        self.busy.show()
 
-        `always` runs whether the work succeeded or failed, and exists because
-        anything that disables a control before starting has to re-enable it
-        afterwards. Without it a single transient failure — an unplugged
-        microphone, a model that will not compile — left the record button
-        disabled for the lifetime of the window.
-        """
-        self.status.set(description)
-        self.busy.pack(side="right")
-        self.busy.start(12)
+    def _task_finished(self, description: str, elapsed: float, ok: bool):
+        if not self.tasks.running:
+            self.busy.hide()
+        if ok:
+            # A done handler may already have written a more useful line.
+            if self._status_message == f"{description}…":
+                self.set_status(f"{description} — done in {elapsed:.2f}s")
+        else:
+            self.set_status(f"{description} — failed")
 
-        def worker():
-            started = time.perf_counter()
-            try:
-                result = work()
-                self.events.put(("ok", description, time.perf_counter() - started, result, done, always))
-            except Exception as exc:  # surfaced in the UI rather than a traceback
-                self.events.put(("error", description, time.perf_counter() - started, exc, done, always))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _drain(self):
-        try:
-            while True:
-                kind, description, elapsed, payload, done, always = self.events.get_nowait()
-                self.busy.stop()
-                self.busy.pack_forget()
-                try:
-                    if kind == "ok":
-                        self.status.set(f"{description} — done in {elapsed:.2f}s")
-                        if done:
-                            done(payload)
-                    else:
-                        self.status.set(f"{description} — failed")
-                        messagebox.showerror(description, str(payload))
-                finally:
-                    # Runs even if `done` itself raises, so a bug in a result
-                    # handler cannot leave the window in a disabled state.
-                    if always:
-                        always()
-        except queue.Empty:
-            pass
-        self.root.after(80, self._drain)
-
-    @staticmethod
-    def _show(widget: tk.Text, content: str):
-        widget.delete("1.0", "end")
-        widget.insert("1.0", content)
+    def _run(self, description, work, done=None, always=None):
+        self.tasks.run(description, work, done, always)
 
     def _copy(self, content: str):
+        content = content.strip()
         if not content:
             return
         try:
-            self.status.set(f"Copied to the clipboard using {copy_text(content)}")
+            self.set_status(f"Copied to the clipboard using {copy_text(content)}")
         except Exception as exc:
-            messagebox.showerror("Clipboard unavailable", str(exc))
+            self.tasks.on_error("Clipboard unavailable", str(exc))
 
-    # ------------------------------------------------------------------ voice
+    # -------------------------------------------------------------- overview
 
-    def _voice_tab(self):
-        tab = self._tab("Voice")
-        row = ttk.Frame(tab)
-        row.pack(fill="x")
-        self.record_button = ttk.Button(row, text="Start recording", command=self.toggle_record)
-        self.record_button.pack(side="left")
-        ttk.Button(row, text="Transcribe a file…", command=self.transcribe_file).pack(side="left", padx=8)
-        ttk.Button(row, text="Copy", command=lambda: self._copy(self.voice_out.get("1.0", "end").strip())).pack(side="left")
-        self.model_text = tk.StringVar(value=f"model: {WHISPER_MODEL.name}")
-        ttk.Label(row, textvariable=self.model_text, style="Muted.TLabel").pack(side="right")
-        self.voice_out = self._text(tab)
-        ttk.Label(
-            tab,
-            text="Recording uses the system default microphone. Transcription runs on the NPU.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(8, 0))
+    def _overview_page(self) -> QWidget:
+        page = Page("Overview", "What the NPU, its models and the desktop integration look like right now.")
+        page.header.add_action(button("Copy report", lambda: self._copy(self.report)))
+        page.header.add_action(button("Refresh", self.refresh_overview))
+        self.report = ""
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.tiles = {}
+        for index, (key, caption) in enumerate(
+            [
+                ("npu", "NPU"),
+                ("driver", "Driver"),
+                ("openvino", "OpenVINO"),
+                ("models", "Models"),
+                ("index", "Search index"),
+                ("documents", "Documents"),
+            ]
+        ):
+            tile = StatTile(caption)
+            self.tiles[key] = tile
+            grid.addWidget(tile, index // 3, index % 3)
+        page.add(grid)
+
+        models = Card("Models", "Downloaded with scripts/download-models.py.")
+        self.model_rows = QGridLayout()
+        self.model_rows.setHorizontalSpacing(14)
+        self.model_rows.setVerticalSpacing(8)
+        models.add(self.model_rows)
+        page.add(models)
+
+        lower = QHBoxLayout()
+        lower.setSpacing(12)
+        self.desktop_card = Card("Desktop integration")
+        self.desktop_rows = QGridLayout()
+        self.desktop_rows.setHorizontalSpacing(14)
+        self.desktop_card.add(self.desktop_rows)
+        self.desktop_card.body.addStretch(1)
+        lower.addWidget(self.desktop_card, 1)
+        self.paths_card = Card("Paths")
+        self.paths_rows = QGridLayout()
+        self.paths_rows.setHorizontalSpacing(14)
+        self.paths_card.add(self.paths_rows)
+        self.paths_card.body.addStretch(1)
+        lower.addWidget(self.paths_card, 1)
+        page.add(lower)
+        page.layout_.addStretch(1)
+        return page
+
+    @staticmethod
+    def _fill(grid: QGridLayout, rows: list[tuple]):
+        while grid.count():
+            item = grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for index, entry in enumerate(rows):
+            grid.addWidget(label(entry[0], "muted"), index, 0, Qt.AlignmentFlag.AlignTop)
+            if len(entry) > 2 and entry[2]:
+                grid.addWidget(Badge(*entry[2]), index, 1, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            text = str(entry[1])
+            value = label(text, wrap=True, selectable=True)
+            if isinstance(entry[1], Path):
+                value.setText(entry[1].name if entry[1].name else text)
+                value.setToolTip(text)
+            grid.addWidget(value, index, 2)
+        grid.setColumnStretch(2, 1)
+
+    def refresh_overview(self):
+        def work():
+            # Reported, not raised. This runs when the window opens, and a
+            # machine with no working OpenVINO should see a description of the
+            # problem rather than a modal error before anything else.
+            info = {"devices": {}, "npu": {}, "openvino": None, "error": None}
+            try:
+                import openvino as ov
+
+                core = ov.Core()
+                info["openvino"] = ov.__version__
+                info["devices"] = {
+                    name: core.get_property(name, "FULL_DEVICE_NAME") for name in core.available_devices
+                }
+                if "NPU" in core.available_devices:
+                    for key, prop in (
+                        ("architecture", "DEVICE_ARCHITECTURE"),
+                        ("driver", "NPU_DRIVER_VERSION"),
+                        ("compiler", "NPU_COMPILER_VERSION"),
+                        ("precisions", "OPTIMIZATION_CAPABILITIES"),
+                    ):
+                        try:
+                            info["npu"][key] = core.get_property("NPU", prop)
+                        except Exception:
+                            info["npu"][key] = None
+            except Exception as exc:
+                info["error"] = str(exc)
+            try:
+                from .semantic import SemanticIndex
+
+                info["index"] = SemanticIndex().status() if SEMANTIC_DB.exists() else None
+            except Exception:
+                info["index"] = None
+            try:
+                from .documents import ocr_backend
+
+                info["documents"] = ocr_backend()
+            except Exception:
+                info["documents"] = "unavailable"
+            info["desktop"] = summary()
+            return info
+
+        self._run("Checking the NPU", work, self._show_overview)
+
+    def _show_overview(self, info: dict):
+        npu, devices = info["npu"], info["devices"]
+        has_npu = "NPU" in devices
+        self.tiles["npu"].set(
+            devices.get("NPU", "Not found"),
+            f"architecture {npu.get('architecture')}" if has_npu else "Check the driver with intel-npu-info.",
+            ("Online", "ok") if has_npu else ("Missing", "bad"),
+        )
+        self.npu_badge.set("● NPU online" if has_npu else "● NPU missing", "ok" if has_npu else "bad")
+        self.tiles["driver"].set(
+            str(npu.get("driver") or "—"),
+            f"compiler {npu.get('compiler')}" if npu.get("compiler") else "",
+        )
+        self.tiles["openvino"].set(
+            (info["openvino"] or "unavailable").split("-")[0],
+            info["error"] or f"{len(devices)} device(s): {', '.join(devices) or 'none'}",
+            None if info["openvino"] else ("Error", "bad"),
+        )
+        present = sum(path.exists() for _, path in _models())
+        self.tiles["models"].set(
+            f"{present} / {len(_models())}",
+            "installed",
+            ("Complete", "ok") if present == len(_models()) else ("Incomplete", "warn"),
+        )
+        index = info.get("index")
+        if index:
+            self.tiles["index"].set(f"{index['files']:,} files", f"{index['chunks']:,} passages in {len(index['roots'])} folder(s)")
+        else:
+            self.tiles["index"].set("Empty", "Index a folder on the Search page.")
+        backend = str(info.get("documents") or "unavailable")
+        self.tiles["documents"].set(
+            backend.split(" ")[0],
+            "PDF, Office and image indexing" if not backend.startswith("unavailable") else "pip install liteparse to enable",
+            ("On", "ok") if not backend.startswith("unavailable") else ("Off", "neutral"),
+        )
+
+        self._fill(
+            self.model_rows,
+            [
+                (name, path, ("Present", "ok") if path.exists() else ("Missing", "bad"))
+                for name, path in _models()
+            ],
+        )
+        desktop = info["desktop"]
+        self._fill(
+            self.desktop_rows,
+            [
+                ("Session", f"{desktop['desktop']} ({desktop['session']})"),
+                (
+                    "Screenshot",
+                    ", ".join(desktop["capture"]) or "install spectacle, gnome-screenshot, cosmic-screenshot or grim",
+                    ("OK", "ok") if desktop["capture"] else ("None", "bad"),
+                ),
+                (
+                    "Clipboard",
+                    ", ".join(desktop["clipboard"]) or "install wl-clipboard, xclip or xsel",
+                    ("OK", "ok") if desktop["clipboard"] else ("None", "bad"),
+                ),
+            ],
+        )
+        self._fill(
+            self.paths_rows,
+            [
+                ("Data", str(DATA_DIR)),
+                ("Index", f"{SEMANTIC_DB.name}{'' if SEMANTIC_DB.exists() else ' (not created yet)'}"),
+                ("Settings", Path(config.settings_path()).name),
+            ],
+        )
+
+        lines = [f"OpenVINO {info['openvino'] or 'unavailable'}"]
+        lines += [f"{name:5s} {full}" for name, full in devices.items()]
+        lines += [f"NPU {key:12s} {value}" for key, value in npu.items()]
+        lines += [f"model {name:10s} {'present' if path.exists() else 'missing'} {path}" for name, path in _models()]
+        lines += [
+            f"desktop {desktop['desktop']} ({desktop['session']})",
+            f"capture {', '.join(desktop['capture']) or 'none'}",
+            f"clipboard {', '.join(desktop['clipboard']) or 'none'}",
+            f"documents {backend}",
+        ]
+        self.report = "\n".join(lines)
+
+    # ----------------------------------------------------------------- voice
+
+    def _voice_page(self) -> QWidget:
+        page = Page("Voice", "Dictate or transcribe a file with Whisper on the NPU. Nothing leaves this machine.")
+        self.model_badge = Badge(f"model  {WHISPER_MODEL.name}", "neutral")
+        page.header.add_action(self.model_badge)
+
+        controls = Card()
+        layout = QHBoxLayout()
+        layout.setSpacing(18)
+        self.record_button = button("Record", self.toggle_record, primary=True, name="recordButton")
+        self.record_button.setToolTip("Start recording (Ctrl+R)")
+        QShortcut(QKeySequence("Ctrl+R"), self, self.toggle_record)
+        layout.addWidget(self.record_button)
+        text = QVBoxLayout()
+        text.setSpacing(4)
+        self.record_title = label("Ready to record", "sectionTitle")
+        self.record_hint = label(
+            "Uses the system default microphone. The transcript is copied to the clipboard.", "hint", wrap=True
+        )
+        text.addStretch(1)
+        text.addWidget(self.record_title)
+        text.addWidget(self.record_hint)
+        text.addStretch(1)
+        layout.addLayout(text, 1)
+        layout.addWidget(button("Transcribe a file…", self.transcribe_file))
+        controls.add(layout)
+        page.add(controls)
+
+        self.voice_out = QPlainTextEdit()
+        self.voice_out.setObjectName("transcript")
+        self.voice_out.setPlaceholderText("Your transcript appears here.")
+        page.add(self.voice_out, 1)
+        page.add(row(None, button("Clear", self.voice_out.clear, name="ghost"),
+                     button("Copy", lambda: self._copy(self.voice_out.toPlainText()))))
+
+        self.record_timer = QTimer(self)
+        self.record_timer.setInterval(250)
+        self.record_timer.timeout.connect(
+            lambda: self.record_title.setText(f"Recording  {format_elapsed(self.recorder.elapsed)}")
+        )
+        return page
 
     def toggle_record(self):
-        if self.recorder is None:
-            handle = tempfile.NamedTemporaryFile(prefix="intel-npu-panel-", suffix=".wav", delete=False)
-            handle.close()
-            self.audio_path = handle.name
-            self.recorder = subprocess.Popen(
-                ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", self.audio_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            self.record_button.configure(text="Stop and transcribe")
-            self.status.set("Recording…")
+        if not self.record_button.isEnabled():
             return
-        recorder, self.recorder = self.recorder, None
-        os.killpg(recorder.pid, signal.SIGINT)
-        recorder.wait(timeout=5)
-        self.record_button.configure(text="Start recording", state="disabled")
-        path = self.audio_path
+        if not self.recorder.active:
+            try:
+                self.recorder.start()
+            except FileNotFoundError:
+                self.tasks.on_error("Recording unavailable", "pw-record was not found. Install pipewire-utils.")
+                return
+            self.record_button.setText("Stop")
+            self.record_button.setToolTip("Stop and transcribe (Ctrl+R)")
+            set_primary(self.record_button, danger=True)
+            self.record_hint.setText("Speak now. Press Stop when you are done.")
+            self.record_timer.start()
+            self.set_status("Recording…")
+            return
+        path = self.recorder.stop()
+        self.record_timer.stop()
+        self.record_button.setText("Record")
+        set_primary(self.record_button, True)
+        self.record_button.setEnabled(False)
+        self.record_title.setText("Transcribing…")
 
         def work():
             from .audio import decode_audio, transcribe
@@ -294,19 +473,22 @@ class Panel:
             return transcribe(decode_audio(Path(path)))
 
         def done(result):
-            self._show(self.voice_out, result)
+            self.voice_out.setPlainText(result)
             self._copy(result)
 
         def always():
-            self.record_button.configure(state="normal")
-            self._discard_recording()
+            self.record_button.setEnabled(True)
+            self.record_title.setText("Ready to record")
+            self.record_hint.setText(
+                "Uses the system default microphone. The transcript is copied to the clipboard."
+            )
+            self.recorder.discard()
 
         self._run("Transcribing on the NPU", work, done, always)
 
     def transcribe_file(self):
-        chosen = filedialog.askopenfilename(
-            title="Choose an audio file",
-            filetypes=[("Audio", "*.wav *.mp3 *.m4a *.flac *.ogg *.webm *.opus"), ("All files", "*")],
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Choose an audio file", "", "Audio (*.wav *.mp3 *.m4a *.flac *.ogg *.webm *.opus);;All files (*)"
         )
         if not chosen:
             return
@@ -316,52 +498,67 @@ class Panel:
 
             return transcribe_file(Path(chosen))
 
-        self._run(f"Transcribing {Path(chosen).name}", work, lambda r: self._show(self.voice_out, r))
+        self._run(f"Transcribing {Path(chosen).name}", work, self.voice_out.setPlainText)
 
-    def _discard_recording(self):
-        if not self.audio_path:
-            return
-        try:
-            os.unlink(self.audio_path)
-        except OSError:
-            pass
-        self.audio_path = None
+    # ---------------------------------------------------------------- screen
 
-    # ----------------------------------------------------------------- screen
+    def _screen_page(self) -> QWidget:
+        page = Page(
+            "Screen",
+            "Turn what is on screen into text an agent can read, at a fraction of an image's token cost.",
+        )
+        controls = Card()
+        self.detail = QComboBox()
+        self.detail.addItems(["text", "lines", "words"])
+        self.detail.setCurrentText("lines")
+        self.detail.setToolTip("text: plain text · lines: text with positions · words: per-word boxes")
+        controls.add(
+            row(
+                button("Capture monitor", lambda: self.read_screen(None), primary=True),
+                button("Read an image…", self.read_image),
+                None,
+                label("Detail", "muted"),
+                self.detail,
+            )
+        )
+        page.add(controls)
 
-    def _screen_tab(self):
-        tab = self._tab("Screen")
-        row = ttk.Frame(tab)
-        row.pack(fill="x")
-        ttk.Button(row, text="Capture monitor", command=lambda: self.read_screen(None)).pack(side="left")
-        ttk.Button(row, text="Read an image…", command=self.read_image).pack(side="left", padx=8)
-        ttk.Label(row, text="detail:", style="Muted.TLabel").pack(side="left", padx=(12, 4))
-        self.detail = tk.StringVar(value="lines")
-        ttk.Combobox(row, textvariable=self.detail, values=["text", "lines", "words"], width=8, state="readonly").pack(side="left")
-        ttk.Button(row, text="Copy", command=lambda: self._copy(self.screen_out.get("1.0", "end").strip())).pack(side="right")
-        self.screen_out = self._text(tab)
-        ttk.Label(
-            tab,
-            text=(
-                "screen_to_text reads with Tesseract, not the NPU, and reports widget text only — "
-                "no widget type, state, or anything off-screen. Prefer a browser's accessibility "
-                "tree for web pages."
-            ),
-            style="Muted.TLabel",
-            wraplength=860,
-            justify="left",
-        ).pack(anchor="w", pady=(8, 0))
+        self.screen_stats = QHBoxLayout()
+        self.screen_stats.setSpacing(8)
+        self.screen_badges = [Badge("", "neutral") for _ in range(3)]
+        for badge in self.screen_badges:
+            badge.hide()
+            self.screen_stats.addWidget(badge)
+        self.screen_stats.addStretch(1)
+        page.add(self.screen_stats)
+
+        self.screen_out = QPlainTextEdit()
+        self.screen_out.setObjectName("mono")
+        self.screen_out.setPlaceholderText("Captured text appears here.")
+        page.add(self.screen_out, 1)
+        page.add(
+            row(
+                label(
+                    "Reads with Tesseract, not the NPU, and reports text only: no widget types, states "
+                    "or anything off-screen. For web pages, a browser's accessibility tree is better.",
+                    "hint",
+                    wrap=True,
+                ),
+                button("Copy", lambda: self._copy(self.screen_out.toPlainText())),
+                stretch_at=0,
+            )
+        )
+        return page
 
     def read_image(self):
-        chosen = filedialog.askopenfilename(
-            title="Choose an image",
-            filetypes=[("Images", "*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff"), ("All files", "*")],
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Choose an image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All files (*)"
         )
         if chosen:
             self.read_screen(Path(chosen))
 
     def read_screen(self, path):
-        detail = self.detail.get()
+        detail = self.detail.currentText()
 
         def work():
             from .ocr import capture_current_monitor, structured_text
@@ -373,47 +570,89 @@ class Panel:
 
         def done(result):
             stats = result["stats"]
-            head = (
-                f"{stats['lines']} lines, {stats['words']} words, {stats['pages']} page(s)\n"
-                f"~{stats['estimated_tokens']} tokens vs ~{stats['estimated_image_tokens_avoided']} "
-                f"as an image\n\n"
-            )
+            for badge, (text, tone) in zip(
+                self.screen_badges,
+                [
+                    (f"{stats['lines']} lines · {stats['words']} words", "neutral"),
+                    (f"~{stats['estimated_tokens']:,} tokens", "ok"),
+                    (f"~{stats['estimated_image_tokens_avoided']:,} as an image", "neutral"),
+                ],
+            ):
+                badge.set(text, tone)
+                badge.show()
             body = result.get("text") or "\n".join(
                 f"{line['bbox']}  conf={line['conf']:3d}  {line['text']}" for line in result["lines"]
             )
-            self._show(self.screen_out, head + body + "\n\n" + "\n".join(result["warnings"]))
+            warnings = "\n".join(result["warnings"])
+            self.screen_out.setPlainText(body + (f"\n\n{warnings}" if warnings else ""))
 
         self._run("Reading the screen", work, done)
 
-    # ----------------------------------------------------------------- search
+    # ---------------------------------------------------------------- search
 
-    def _search_tab(self):
-        tab = self._tab("Search")
-        index_row = ttk.Frame(tab)
-        index_row.pack(fill="x")
-        ttk.Button(index_row, text="Index a folder…", command=self.index_folder).pack(side="left")
-        ttk.Button(index_row, text="Filter a file…", command=self.filter_file).pack(side="left", padx=8)
-        self.rerank = tk.BooleanVar(value=False)
-        self.rerank_box = ttk.Checkbutton(index_row, text="rerank", variable=self.rerank)
-        self.rerank_box.pack(side="right")
-        if not RERANK_MODEL.is_dir():
-            self.rerank_box.configure(state="disabled")
+    def _search_page(self) -> QWidget:
+        page = Page(
+            "Search",
+            "Search your own files by meaning. Embeddings are computed on the NPU and stay on this machine.",
+        )
+        page.header.add_action(button("Filter a file…", self.filter_file,
+                                      tip="Keep only the parts of one large file that match the query"))
+        page.header.add_action(button("Index a folder…", self.index_folder))
 
-        query_row = ttk.Frame(tab)
-        query_row.pack(fill="x", pady=(10, 0))
-        self.query = tk.StringVar()
-        entry = ttk.Entry(query_row, textvariable=self.query)
-        entry.pack(side="left", fill="x", expand=True)
-        entry.bind("<Return>", lambda _event: self.search())
-        ttk.Button(query_row, text="Search", command=self.search).pack(side="left", padx=(8, 0))
-        self.search_out = self._text(tab)
-        note = "Reranking re-scores the top passages with a cross-encoder."
-        if not RERANK_MODEL.is_dir():
-            note += "  Not installed — run scripts/download-models.py --with-reranker."
-        ttk.Label(tab, text=note, style="Muted.TLabel", wraplength=860, justify="left").pack(anchor="w", pady=(8, 0))
+        self.query = QLineEdit()
+        self.query.setObjectName("searchField")
+        self.query.setPlaceholderText("What are you looking for?")
+        self.query.returnPressed.connect(self.search)
+        self.rerank = QCheckBox("Rerank")
+        if RERANK_MODEL.is_dir():
+            self.rerank.setToolTip("Re-score the top passages with a cross-encoder. Slower, often better.")
+        else:
+            self.rerank.setEnabled(False)
+            self.rerank.setToolTip("Not installed. Run scripts/download-models.py --with-reranker.")
+        page.add(row(self.query, self.rerank, button("Search", self.search, primary=True), stretch_at=0))
+
+        self.index_summary = label("", "hint", wrap=True)
+        page.add(self.index_summary)
+
+        self.search_out = QTextBrowser()
+        self.search_out.setOpenLinks(False)
+        self.search_out.anchorClicked.connect(self._open_hit)
+        self.search_out.setPlaceholderText("Results appear here.")
+        page.add(self.search_out, 1)
+        self._refresh_index_summary()
+        return page
+
+    def _refresh_index_summary(self):
+        if not SEMANTIC_DB.exists():
+            self.index_summary.setText("Nothing indexed yet. Choose Index a folder to start.")
+            return
+        try:
+            from .semantic import SemanticIndex
+
+            status = SemanticIndex().status()
+        except Exception:
+            return
+        roots = ", ".join(Path(root).name or root for root in status["roots"][:4])
+        more = f" and {len(status['roots']) - 4} more" if len(status["roots"]) > 4 else ""
+        self.index_summary.setText(
+            f"{status['files']:,} files and {status['chunks']:,} passages indexed from {roots}{more}."
+        )
+
+    def _palette_html(self) -> dict:
+        p = theme.current()
+        return {"muted": p.muted, "accent": p.accent, "border": p.border, "raised": p.raised, "text": p.text}
+
+    @staticmethod
+    def _href(path: Path) -> str:
+        """A link that survives spaces and quotes in the file name."""
+        encoded = QUrl.fromLocalFile(str(path)).toEncoded(QUrl.ComponentFormattingOption.FullyEncoded)
+        return html.escape(bytes(encoded).decode("ascii").replace("'", "%27"), quote=True)
+
+    def _open_hit(self, url: QUrl):
+        QDesktopServices.openUrl(url)
 
     def index_folder(self):
-        chosen = filedialog.askdirectory(title="Choose a folder to index")
+        chosen = QFileDialog.getExistingDirectory(self, "Choose a folder to index")
         if not chosen:
             return
 
@@ -422,42 +661,78 @@ class Panel:
 
             return SemanticIndex().index(chosen)
 
-        self._run(f"Indexing {Path(chosen).name}", work, lambda r: self._show(self.search_out, json.dumps(r, indent=2)))
+        def done(result):
+            c = self._palette_html()
+            parts = [
+                f"<h3>Indexed {html.escape(Path(chosen).name)}</h3>",
+                f"<p>{result['files_seen']:,} files seen · {result['files_updated']:,} updated · "
+                f"{result['files_unchanged']:,} unchanged · {result['files_removed']:,} removed · "
+                f"{result['chunks_added']:,} passages added</p>",
+            ]
+            if result.get("documents_enabled"):
+                parts.append(f"<p>{result.get('documents_read', 0):,} documents converted with LiteParse.</p>")
+            for key in ("rebuilt", "warning"):
+                if result.get(key):
+                    parts.append(f"<p style='color:{c['muted']}'>{html.escape(result[key])}</p>")
+            failures = result.get("document_failures") or []
+            if failures:
+                parts.append("<p><b>Could not convert:</b></p><ul>")
+                parts += [f"<li>{html.escape(item)}</li>" for item in failures]
+                parts.append("</ul>")
+            self.search_out.setHtml("".join(parts))
+            self._refresh_index_summary()
+
+        self._run(f"Indexing {Path(chosen).name}", work, done)
 
     def search(self):
-        query = self.query.get().strip()
+        query = self.query.text().strip()
         if not query:
+            self.query.setFocus()
             return
-        rerank = self.rerank.get()
+        rerank = self.rerank.isChecked()
 
         def work():
             from .semantic import SemanticIndex
 
             return SemanticIndex().search(query, 8, None, rerank or None)
 
-        def done(hits):
-            if not hits:
-                self._show(self.search_out, "No matches. Index a folder first, or try other words.")
-                return
-            lines = []
-            for hit in hits:
-                score = f"cos={hit['score']:.3f}"
-                if "rerank_score" in hit:
-                    score += f"  rerank={hit['rerank_score']:+.2f}"
-                lines.append(f"{score}  {hit['path']}:{hit['start_line']}-{hit['end_line']}")
-                lines.append("    " + hit["text"].strip().replace("\n", "\n    ")[:400])
-                lines.append("")
-            self._show(self.search_out, "\n".join(lines))
+        self._run("Searching on the NPU", work, self._show_hits)
 
-        self._run("Searching on the NPU", work, done)
+    def _show_hits(self, hits: list[dict]):
+        self._last_hits = hits
+        c = self._palette_html()
+        if not hits:
+            self.search_out.setHtml(
+                f"<p style='color:{c['muted']}'>No matches. Index a folder first, or try other words.</p>"
+            )
+            return
+        blocks = []
+        for hit in hits:
+            path = Path(hit["path"])
+            score = f"{hit['score']:.2f}"
+            if "rerank_score" in hit:
+                score += f" · rerank {hit['rerank_score']:+.2f}"
+            snippet = html.escape(hit["text"].strip()[:500]).replace("\n", "<br>")
+            blocks.append(
+                f"<table width='100%' cellpadding='12' cellspacing='0' border='0' "
+                f"style='margin-bottom:10px; background:{c['raised']}'><tr><td>"
+                f"<a href='{self._href(path)}' "
+                f"style='color:{c['accent']}; font-weight:600; text-decoration:none'>{html.escape(path.name)}</a>"
+                f"&nbsp;&nbsp;<span style='color:{c['muted']}'>lines {hit['start_line']}–{hit['end_line']} · "
+                f"score {score}</span><br>"
+                f"<span style='color:{c['muted']}; font-size:9pt'>{html.escape(str(path.parent))}</span>"
+                f"<p style='margin-top:6px'>{snippet}</p></td></tr></table>"
+            )
+        self.search_out.setHtml("".join(blocks))
 
     def filter_file(self):
-        chosen = filedialog.askopenfilename(title="Choose a large text file to filter")
-        if not chosen:
-            return
-        query = self.query.get().strip()
+        query = self.query.text().strip()
         if not query:
-            messagebox.showinfo("A question is needed", "Type what you are looking for in the query box first.")
+            self.tasks.on_error("A question is needed", "Type what you are looking for in the search box first.")
+            self.query.setFocus()
+            return
+        chosen, _ = QFileDialog.getOpenFileName(self, "Choose a large text file to filter")
+        if not chosen:
             return
 
         def work():
@@ -466,178 +741,124 @@ class Panel:
             return filter_context(chosen, query)
 
         def done(result):
+            c = self._palette_html()
             head = (
-                f"{result['input']['lines']} lines in, {result['returned']['lines']} out — "
-                f"{result['returned']['reduction']} fewer tokens "
-                f"(~{result['input']['estimated_tokens']} to ~{result['returned']['estimated_tokens']})\n"
-                f"{result['dropped']['note']}\n\n"
+                f"<h3>{html.escape(Path(chosen).name)}</h3><p>{result['input']['lines']:,} lines in, "
+                f"{result['returned']['lines']:,} out · {result['returned']['reduction']} fewer tokens "
+                f"(~{result['input']['estimated_tokens']:,} → ~{result['returned']['estimated_tokens']:,})</p>"
+                f"<p style='color:{c['muted']}'>{html.escape(result['dropped']['note'])}</p>"
             )
-            body = "\n\n".join(
-                f"lines {span['start_line']}-{span['end_line']}  score={span['score']:.3f}\n{span['text']}"
+            spans = "".join(
+                f"<p style='color:{c['muted']}'>lines {span['start_line']}–{span['end_line']} · "
+                f"score {span['score']:.3f}</p><pre>{html.escape(span['text'])}</pre>"
                 for span in result["spans"]
             )
-            self._show(self.search_out, head + body)
+            self.search_out.setHtml(head + spans)
 
         self._run(f"Filtering {Path(chosen).name}", work, done)
 
-    # ----------------------------------------------------------------- config
+    # -------------------------------------------------------------- settings
 
-    def _config_tab(self):
-        tab = self._tab("Config")
-        ttk.Label(tab, text="Speech model", style="Heading.TLabel").pack(anchor="w")
-        row = ttk.Frame(tab)
-        row.pack(fill="x", pady=(4, 2))
-        self.whisper_choice = tk.StringVar(value=WHISPER_MODEL.name)
-        ttk.Combobox(row, textvariable=self.whisper_choice, values=_model_choices(), width=32, state="readonly").pack(side="left")
-        ttk.Button(row, text="Save", command=self.save_whisper).pack(side="left", padx=8)
-        self.whisper_note = ttk.Label(tab, text="", style="Muted.TLabel", wraplength=860, justify="left")
-        self.whisper_note.pack(anchor="w")
+    def _settings_page(self) -> QWidget:
+        page = Page("Settings", "Changes apply to applications started afterwards, not to models already loaded.")
 
-        ttk.Label(tab, text="Plugin options", style="Heading.TLabel").pack(anchor="w", pady=(16, 4))
-        self.cache_var = tk.BooleanVar(value=config.flag("model_cache"))
-        self.turbo_var = tk.BooleanVar(value=config.flag("turbo"))
-        ttk.Checkbutton(
-            tab, text="Cache compiled models on disk", variable=self.cache_var,
-            command=lambda: self.save_flag("model_cache", self.cache_var),
-        ).pack(anchor="w")
-        ttk.Label(
-            tab,
-            text=(
-                "Saves about 0.1s of load time for roughly 1.2 GB, because the driver already "
-                "caches the same graphs. Worth it only to avoid an occasional cold recompile."
-            ),
-            style="Muted.TLabel", wraplength=860, justify="left",
-        ).pack(anchor="w", padx=(22, 0))
-        ttk.Checkbutton(
-            tab, text="NPU turbo", variable=self.turbo_var,
-            command=lambda: self.save_flag("turbo", self.turbo_var),
-        ).pack(anchor="w", pady=(8, 0))
-        ttk.Label(
-            tab,
-            text="Measured no effect on these models (241.2ms against 240.1ms). Raises power draw.",
-            style="Muted.TLabel", wraplength=860, justify="left",
-        ).pack(anchor="w", padx=(22, 0))
+        appearance = Card("Appearance", "System follows the desktop's light or dark preference.")
+        self.theme_choice = QComboBox()
+        self.theme_choice.addItems([name.capitalize() for name in theme.THEMES])
+        self.theme_choice.setCurrentText(theme.preference().capitalize())
+        self.theme_choice.setMinimumWidth(180)
+        self.theme_choice.currentTextChanged.connect(self.save_theme)
+        appearance.add(row(self.theme_choice, None))
+        page.add(appearance)
 
-        self.override_note = ttk.Label(tab, text="", style="Warn.TLabel", wraplength=860, justify="left")
-        self.override_note.pack(anchor="w", pady=(14, 0))
-        ttk.Label(tab, text=f"Settings file: {config.settings_path()}", style="Muted.TLabel").pack(anchor="w", pady=(12, 0))
-        ttk.Label(
-            tab,
-            text="Changes apply to applications started afterwards, not to this window's loaded model.",
-            style="Muted.TLabel",
-        ).pack(anchor="w")
+        speech = Card("Speech model", "Larger Whisper models are more accurate and slower.")
+        self.whisper_choice = QComboBox()
+        self.whisper_choice.addItems(_model_choices())
+        self.whisper_choice.setCurrentText(WHISPER_MODEL.name)
+        self.whisper_choice.setMinimumWidth(280)
+        speech.add(row(self.whisper_choice, button("Save", self.save_whisper, primary=True), None))
+        self.whisper_note = label("", "hint", wrap=True)
+        self.whisper_note.hide()
+        speech.add(self.whisper_note)
+        page.add(speech)
+
+        options = Card("Runtime options")
+        self.cache_box = QCheckBox("Cache compiled models on disk")
+        self.cache_box.setChecked(config.flag("model_cache"))
+        self.cache_box.toggled.connect(lambda value: self.save_flag("model_cache", value))
+        options.add(self.cache_box)
+        options.add(label(
+            "Saves about 0.1 s of load time for roughly 1.2 GB, because the driver already caches the same "
+            "graphs. Worth it only to avoid an occasional cold recompile.", "hint", wrap=True))
+        self.turbo_box = QCheckBox("NPU turbo")
+        self.turbo_box.setChecked(config.flag("turbo"))
+        self.turbo_box.toggled.connect(lambda value: self.save_flag("turbo", value))
+        options.add(self.turbo_box)
+        options.add(label("Measured no effect on these models (241.2 ms against 240.1 ms). Raises power draw.",
+                          "hint", wrap=True))
+        page.add(options)
+
+        self.override_note = label("", "warning", wrap=True)
+        page.add(self.override_note)
+        page.add(label(f"Settings file: {config.settings_path()}", "hint", selectable=True))
+        page.layout_.addStretch(1)
         self._refresh_overrides()
+        return page
 
     def save_whisper(self):
-        config.update("whisper_model", self.whisper_choice.get())
-        self.whisper_note.configure(
-            text=f"Saved. New transcriptions use {self.whisper_choice.get()} once an application is restarted."
+        config.update("whisper_model", self.whisper_choice.currentText())
+        self.whisper_note.setText(
+            f"Saved. New transcriptions use {self.whisper_choice.currentText()} once an application is restarted."
         )
+        self.whisper_note.show()
+        self.model_badge.set(f"model  {self.whisper_choice.currentText()}", "neutral")
         self._refresh_overrides()
 
-    def save_flag(self, name: str, variable: tk.BooleanVar):
-        config.update(name, bool(variable.get()))
-        self.status.set(f"Saved {name} = {variable.get()}")
+    def save_theme(self, choice: str):
+        config.update("theme", choice.lower())
+        theme.restyle_app(QApplication.instance())
+        # Result cards are HTML with colours baked in, so redraw them.
+        if getattr(self, "_last_hits", None) is not None:
+            self._show_hits(self._last_hits)
+        self.set_status(f"Appearance: {choice}")
+        self._refresh_overrides()
+
+    def save_flag(self, name: str, value: bool):
+        config.update(name, bool(value))
+        self.set_status(f"Saved {name} = {bool(value)}")
         self._refresh_overrides()
 
     def _refresh_overrides(self):
         masked = [
             f"{name} (set by {config.overridden(name)})"
-            for name in ("whisper_model", "model_cache", "turbo")
+            for name in ("whisper_model", "model_cache", "turbo", "theme")
             if config.overridden(name)
         ]
-        self.override_note.configure(
-            text=(
-                "These settings are currently overridden by environment variables, so changes here "
-                "will not take effect until the variables are unset: " + ", ".join(masked)
-            )
+        self.override_note.setText(
+            "These settings are overridden by environment variables, so changes here will not take effect "
+            "until the variables are unset: " + ", ".join(masked)
             if masked
             else ""
         )
+        self.override_note.setVisible(bool(masked))
 
-    # ----------------------------------------------------------------- status
+    # ----------------------------------------------------------------- close
 
-    def _status_tab(self):
-        tab = self._tab("Status")
-        row = ttk.Frame(tab)
-        row.pack(fill="x")
-        ttk.Button(row, text="Refresh", command=self.refresh_status).pack(side="left")
-        ttk.Button(row, text="Copy", command=lambda: self._copy(self.status_out.get("1.0", "end").strip())).pack(side="left", padx=8)
-        self.status_out = self._text(tab, height=18)
-        self.refresh_status()
+    def closeEvent(self, event):
+        self.recorder.abort()
+        super().closeEvent(event)
 
-    def refresh_status(self):
-        def work():
-            # Reported as text rather than raised. This runs when the window
-            # opens, and a machine with no working OpenVINO would otherwise be
-            # greeted by a modal error before it could see anything else — on
-            # the one tab whose entire job is to describe the situation.
-            try:
-                import openvino as ov
-            except Exception as exc:
-                return None, {}, f"unavailable ({exc})"
 
-            core = ov.Core()
-            devices = {name: core.get_property(name, "FULL_DEVICE_NAME") for name in core.available_devices}
-            npu = {}
-            if "NPU" in core.available_devices:
-                for label, prop in (
-                    ("architecture", "DEVICE_ARCHITECTURE"),
-                    ("driver", "NPU_DRIVER_VERSION"),
-                    ("compiler", "NPU_COMPILER_VERSION"),
-                    ("precisions", "OPTIMIZATION_CAPABILITIES"),
-                ):
-                    try:
-                        npu[label] = str(core.get_property("NPU", prop))
-                    except Exception:
-                        npu[label] = "unavailable"
-            return devices, npu, ov.__version__
-
-        def done(payload):
-            devices, npu, version = payload
-            lines = [f"OpenVINO {version}", ""]
-            if devices is None:
-                lines.append("No OpenVINO devices could be listed. Check the driver with intel-npu-info.")
-                devices = {}
-            lines += [f"{name:5s} {full}" for name, full in devices.items()]
-            if npu:
-                lines += [""] + [f"NPU {label:12s} {value}" for label, value in npu.items()]
-            lines += ["", "Models"]
-            for label, path in (
-                ("speech", WHISPER_MODEL),
-                ("embedding", EMBEDDING_MODEL),
-                ("reranker", RERANK_MODEL),
-                ("ocr", OCR_MODEL_DIR),
-            ):
-                lines.append(f"  {label:10s} {'present' if path.exists() else 'missing ':8s} {path}")
-            desktop = summary()
-            lines += [
-                "",
-                "Desktop",
-                f"  session    {desktop['desktop']} ({desktop['session']})",
-                f"  screenshot {', '.join(desktop['capture']) or 'NONE — install spectacle, gnome-screenshot, cosmic-screenshot, or grim'}",
-                f"  clipboard  {', '.join(desktop['clipboard']) or 'NONE — install wl-clipboard, xclip, or xsel'}",
-                "",
-                "Paths",
-                f"  data      {DATA_DIR}",
-                f"  index     {SEMANTIC_DB} ({'present' if SEMANTIC_DB.exists() else 'not created yet'})",
-                f"  settings  {config.settings_path()}",
-            ]
-            self._show(self.status_out, "\n".join(lines))
-
-        self._run("Querying OpenVINO", work, done)
-
-    # ------------------------------------------------------------------ close
-
-    def close(self):
-        if self.recorder:
-            os.killpg(self.recorder.pid, signal.SIGTERM)
-            self.recorder = None
-        self._discard_recording()
-        self.root.destroy()
+def application() -> QApplication:
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("Intel NPU Tools")
+    app.setDesktopFileName("intel-npu-panel")
+    theme.apply(app)
+    return app
 
 
 def main():
-    root = tk.Tk()
-    Panel(root)
-    root.mainloop()
+    app = application()
+    window = Panel()
+    window.show()
+    sys.exit(app.exec())

@@ -1,118 +1,162 @@
-import os
-import signal
-import subprocess
-import tempfile
-import threading
+"""Quick dictation: one big button, Whisper on the NPU, result on the clipboard.
+
+Opened from a keyboard shortcut, so it does one thing. The model loads in the
+background while the window appears; the button enables itself when it is ready.
+Every transcript is appended to the history file as well as copied.
+"""
+
+from __future__ import annotations
+
+import sys
 from datetime import datetime
-import tkinter as tk
-from tkinter import messagebox, ttk
 
-from .audio import decode_audio, pipeline, transcribe
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import QApplication, QPlainTextEdit, QVBoxLayout, QWidget
+
 from .desktop import copy_text
-from .paths import HISTORY_FILE
+from .paths import HISTORY_FILE, WHISPER_MODEL
+from .ui import theme
+from .ui.recorder import Recorder, format_elapsed
+from .ui.tasks import TaskRunner
+from .ui.widgets import Badge, button, label, row, set_primary
+
+IDLE_HINT = "Press Record or Ctrl+R. The transcript is copied to the clipboard."
 
 
-class SpeechApp:
-    def __init__(self, root):
-        self.root, self.recorder, self.audio_path = root, None, None
-        root.title("Intel NPU Speech to Text")
-        root.geometry("720x470")
-        root.configure(bg="#181a1f")
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("TFrame", background="#181a1f")
-        style.configure("TLabel", background="#181a1f", foreground="#eef1f6")
-        style.configure("Title.TLabel", font=("Sans", 18, "bold"))
-        style.configure("TButton", padding=9)
-        frame = ttk.Frame(root, padding=20)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Intel NPU Speech to Text", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(frame, text="Private multilingual Whisper transcription on Intel AI Boost").pack(anchor="w", pady=(4, 14))
-        controls = ttk.Frame(frame)
-        controls.pack(fill="x")
-        self.button = ttk.Button(controls, text="Loading NPU model…", state="disabled", command=self.toggle)
-        self.button.pack(side="left")
-        ttk.Button(controls, text="Copy", command=self.copy).pack(side="left", padx=8)
-        self.status = tk.StringVar(value="Loading…")
-        ttk.Label(frame, textvariable=self.status).pack(anchor="w", pady=10)
-        self.text = tk.Text(frame, wrap="word", font=("Sans", 13), bg="#22252b", fg="#f4f6fa", insertbackground="white", relief="flat")
-        self.text.pack(fill="both", expand=True)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        threading.Thread(target=self.load, daemon=True).start()
+class SpeechApp(QWidget):
+    def __init__(self, on_error=None, load_model=True):
+        super().__init__()
+        self.setObjectName("root")
+        self.setWindowTitle("Intel NPU Speech to Text")
+        self.resize(640, 480)
+        self.setMinimumSize(480, 380)
+        self.tasks = TaskRunner(self, on_error)
+        self.recorder = Recorder("intel-npu-speech-")
 
-    def later(self, callback):
-        self.root.after(0, callback)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        self.state = Badge("Loading model…", "busy")
+        layout.addLayout(row(label("Speech to Text", "pageTitle"), None, self.state))
+        layout.addWidget(label(f"Whisper on Intel AI Boost · {WHISPER_MODEL.name} · private, offline", "pageSubtitle"))
+
+        self.record_button = button("Record", self.toggle, primary=True, name="recordButton")
+        self.record_button.setEnabled(False)
+        QShortcut(QKeySequence("Ctrl+R"), self, self.toggle)
+        QShortcut(QKeySequence("Escape"), self, self.close)
+        self.timer_label = label("Starting…", "sectionTitle")
+        self.hint = label("Loading the speech model on the NPU…", "hint", wrap=True)
+        side = QVBoxLayout()
+        side.setSpacing(4)
+        side.addStretch(1)
+        side.addWidget(self.timer_label)
+        side.addWidget(self.hint)
+        side.addStretch(1)
+        layout.addLayout(row(self.record_button, side, spacing=18, stretch_at=1))
+
+        self.text = QPlainTextEdit()
+        self.text.setObjectName("transcript")
+        self.text.setPlaceholderText("Your words appear here.")
+        layout.addWidget(self.text, 1)
+        layout.addLayout(row(None, button("Copy", self.copy)))
+
+        self.ticker = QTimer(self)
+        self.ticker.setInterval(250)
+        self.ticker.timeout.connect(lambda: self.timer_label.setText(f"● {format_elapsed(self.recorder.elapsed)}"))
+        if load_model:
+            self.load()
 
     def load(self):
-        try:
+        def work():
+            from .audio import pipeline
+
             pipeline()
-            self.later(lambda: (self.status.set("Ready — using the system default microphone"), self.button.configure(text="Start recording", state="normal")))
-        except Exception as exc:
-            message = str(exc)
-            self.later(lambda: messagebox.showerror("NPU model error", message))
+
+        def done(_):
+            self.ready()
+
+        self.tasks.run("Loading the speech model", work, done)
+        self.tasks.finished.connect(self._failed_load)
+
+    def _failed_load(self, description, _elapsed, ok):
+        if description == "Loading the speech model" and not ok:
+            self.state.set("Model error", "bad")
+            self.hint.setText("The speech model could not be loaded. Check intel-npu-info.")
+
+    def ready(self):
+        self.record_button.setEnabled(True)
+        self.state.set("Ready", "ok")
+        self.timer_label.setText("Ready to record")
+        self.hint.setText(IDLE_HINT)
 
     def toggle(self):
-        if self.recorder is None:
-            handle = tempfile.NamedTemporaryFile(prefix="intel-npu-speech-", suffix=".wav", delete=False)
-            handle.close()
-            self.audio_path = handle.name
-            self.recorder = subprocess.Popen(
-                ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", self.audio_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            self.button.configure(text="Stop and transcribe")
-            self.status.set("Recording…")
+        if not self.record_button.isEnabled():
             return
-        recorder, self.recorder = self.recorder, None
-        os.killpg(recorder.pid, signal.SIGINT)
-        recorder.wait(timeout=5)
-        self.button.configure(text="Start recording", state="disabled")
-        self.status.set("Transcribing on Intel AI Boost…")
-        threading.Thread(target=self.finish, daemon=True).start()
+        if not self.recorder.active:
+            try:
+                self.recorder.start()
+            except FileNotFoundError:
+                self.tasks.on_error("Recording unavailable", "pw-record was not found. Install pipewire-utils.")
+                return
+            self.record_button.setText("Stop")
+            set_primary(self.record_button, danger=True)
+            self.state.set("Recording", "bad")
+            self.hint.setText("Speak now. Press Stop (or Ctrl+R) when you are done.")
+            self.ticker.start()
+            return
+        path = self.recorder.stop()
+        self.ticker.stop()
+        self.record_button.setText("Record")
+        set_primary(self.record_button, True)
+        self.record_button.setEnabled(False)
+        self.state.set("Transcribing", "busy")
+        self.timer_label.setText("Transcribing…")
+        self.hint.setText("Transcribing on Intel AI Boost…")
 
-    def finish(self):
-        try:
-            result = transcribe(decode_audio(self.audio_path))
+        def work():
+            from .audio import decode_audio, transcribe
+
+            result = transcribe(decode_audio(path))
             HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
             with HISTORY_FILE.open("a", encoding="utf-8") as history:
                 history.write(f"\n[{datetime.now().isoformat(timespec='seconds')}]\n{result}\n")
-            copy_text(result)
-            def update():
-                self.text.delete("1.0", "end")
-                self.text.insert("1.0", result)
-                self.status.set("Done — copied to the clipboard")
-                self.button.configure(state="normal")
-            self.later(update)
-        except Exception as exc:
-            message = str(exc)
-            self.later(lambda: (messagebox.showerror("Transcription failed", message), self.button.configure(state="normal")))
-        finally:
-            self.discard_recording()
+            return result
+
+        def done(result):
+            self.text.setPlainText(result)
+            try:
+                copy_text(result)
+                self.state.set("Copied", "ok")
+            except Exception as exc:
+                self.tasks.on_error("Clipboard unavailable", str(exc))
+
+        def always():
+            self.recorder.discard()
+            self.record_button.setEnabled(True)
+            if self.state.text() == "Transcribing":
+                self.state.set("Ready", "ok")
+            self.timer_label.setText("Ready to record")
+            self.hint.setText(IDLE_HINT)
+
+        self.tasks.run("Transcription", work, done, always)
 
     def copy(self):
-        copy_text(self.text.get("1.0", "end").strip())
+        content = self.text.toPlainText().strip()
+        if content:
+            copy_text(content)
+            self.state.set("Copied", "ok")
 
-    def close(self):
-        if self.recorder:
-            os.killpg(self.recorder.pid, signal.SIGTERM)
-            self.recorder = None
-        self.discard_recording()
-        self.root.destroy()
-
-    def discard_recording(self):
-        """Remove the temporary recording so closing mid-capture leaves nothing behind."""
-        if not self.audio_path:
-            return
-        try:
-            os.unlink(self.audio_path)
-        except OSError:
-            pass
-        self.audio_path = None
+    def closeEvent(self, event):
+        self.recorder.abort()
+        super().closeEvent(event)
 
 
 def main():
-    root = tk.Tk()
-    SpeechApp(root)
-    root.mainloop()
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("Intel NPU Speech to Text")
+    app.setDesktopFileName("intel-npu-speech")
+    theme.apply(app)
+    window = SpeechApp()
+    window.show()
+    sys.exit(app.exec())

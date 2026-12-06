@@ -39,27 +39,36 @@ OpenVINO officially identifies Arrow Lake's NPU 3720 by PCI ID `0xAD1D`. Other I
 ## What it looks like
 
 The control panel is where every feature can be tried and every setting changed.
+It is a Qt 6 window with a section per feature, and it follows the desktop's
+light or dark preference (or a fixed choice in Settings).
 
-![Voice tab: record from the microphone or transcribe a file, on the NPU](docs/images/panel-voice.png)
+The overview shows the NPU, its driver, which models are installed, the search
+index, and what the desktop session can do. That last part helps when a
+screenshot or the clipboard is not working.
 
-Search indexes a folder and retrieves passages by meaning, and `context_filter`
+![Overview: NPU, driver, OpenVINO, models, search index, document indexing and desktop integration](docs/images/panel-overview.png)
+
+Voice records from the microphone, or transcribes a file, with Whisper on the NPU.
+
+![Voice: a record button and the transcript](docs/images/panel-voice.png)
+
+Search indexes a folder and retrieves passages by meaning. With the optional
+`documents` extra that includes PDFs, Office files and scans. `Filter a file…`
 returns only the lines of one large file that answer a question.
 
-![Search tab: semantic search across an indexed folder](docs/images/panel-search.png)
+![Search: semantic search across indexed folders](docs/images/panel-search.png)
 
 Settings that used to be environment variables are editable and persistent. Each
 option states what it measured, so the trade is visible before it is made.
 
-![Config tab: speech model, compiled-model caching, and turbo](docs/images/panel-config.png)
+![Settings: appearance, speech model, compiled-model caching and turbo](docs/images/panel-settings.png)
 
-The status tab reports the device, the driver, which models are installed, and
-what the desktop session can actually do — useful when a screenshot or the
-clipboard is not working.
+The dictation app opened by the keyboard shortcut uses the same design.
 
-![Status tab: OpenVINO devices, NPU driver and compiler, installed models, desktop capabilities](docs/images/panel-status.png)
+![Speech to Text: one button, transcript copied to the clipboard](docs/images/speech.png)
 
-Regenerate these with `scripts/capture-screenshots.sh`. It runs each window on a
-virtual display, so the images do not depend on anyone's wallpaper or theme and
+Regenerate these with `scripts/capture-screenshots.sh`. It renders each window
+offscreen, so the images do not depend on anyone's wallpaper or theme and
 stay reproducible as the interface changes.
 
 ## Install from a package

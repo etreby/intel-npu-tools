@@ -1,71 +1,57 @@
-"""Cover the control panel.
+"""Cover the control panel and the two quick-launch windows.
 
-Constructing Tk widgets needs a display, so the widget tests skip without one
-and the continuous integration runner sees only the pure helpers. The parts
-worth protecting either way are the ones that decide what the window offers:
-a model picker must not list a model that is not installed, and the worker
-plumbing must deliver a failure to the user rather than losing it in a thread.
+The widgets run on Qt's offscreen platform, so these tests need no display and
+behave the same on a desktop, a virtual display and a CI runner. What they
+protect: the model picker never offers a model that is not installed, the
+sections are all there, settings reach the settings file, an environment
+override is shown rather than silently winning, and the worker plumbing
+delivers results and failures on the GUI thread and always re-enables controls.
 """
 
 import os
+import threading
 import time
 
 import pytest
 
-from intel_npu_tools import config, panel
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+
+from intel_npu_tools import config, ocr_app, panel, speech_app  # noqa: E402
+from intel_npu_tools.ui import theme  # noqa: E402
+from intel_npu_tools.ui.tasks import TaskRunner  # noqa: E402
 
 
-def _display() -> bool:
-    """Whether a display can actually be opened, not merely whether one is named.
-
-    Checking the variables alone is not enough: DISPLAY is routinely set to
-    something unreachable — a stale value inherited by a sandbox, or an X server
-    that refuses the connection because no authorization cookie came with it —
-    and every widget test then fails on TclError instead of skipping, which
-    reads as broken code rather than a machine without a display. Connecting
-    once is the only honest test, so that is what this does.
-    """
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        return False
-    try:
-        import tkinter
-    except ImportError:  # a Python built without Tk
-        return False
-    try:
-        tkinter.Tk().destroy()
-    except Exception:
-        return False
-    return True
+@pytest.fixture(scope="session")
+def app():
+    instance = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    theme.apply(instance)
+    return instance
 
 
-needs_display = pytest.mark.skipif(not _display(), reason="constructing Tk widgets needs a display")
+@pytest.fixture
+def errors():
+    return []
 
 
-@pytest.fixture(autouse=True)
-def no_modal_dialogs(monkeypatch):
-    """Never let a test open a real dialog.
+@pytest.fixture
+def window(app, errors, monkeypatch):
+    # The overview asks OpenVINO about the hardware when it opens; that is
+    # slow and machine-specific, so it is skipped here.
+    monkeypatch.setattr(panel.Panel, "refresh_overview", lambda self: None)
+    created = panel.Panel(on_error=lambda title, message: errors.append((title, message)))
+    yield created
+    created.close()
+    created.deleteLater()
 
-    messagebox.showerror is modal: it blocks the event loop until a human
-    clicks it, which under a virtual display means the suite hangs forever
-    rather than failing.
-    """
-    monkeypatch.setattr(panel.messagebox, "showerror", lambda *args, **kwargs: None)
-    monkeypatch.setattr(panel.messagebox, "showinfo", lambda *args, **kwargs: None)
 
-
-def pump(root, ready, timeout=8.0):
-    """Run the event loop until `ready()` or the timeout.
-
-    A bare `root.update()` loop is not enough: results are delivered from an
-    `after` timer, so the loop has to actually let wall-clock time pass or the
-    timer never fires and every worker looks like it produced nothing.
-    """
+def pump(app, ready, timeout=8.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        root.update()
+        app.processEvents()
         if ready():
             return True
-        time.sleep(0.02)
+        time.sleep(0.01)
     return False
 
 
@@ -86,151 +72,144 @@ def test_model_choices_falls_back_when_nothing_is_installed(monkeypatch, tmp_pat
     assert panel._model_choices() == [panel.DEFAULT_WHISPER_MODEL]
 
 
-@needs_display
-def test_every_tab_is_present():
-    import tkinter as tk
-
-    root = tk.Tk()
-    try:
-        window = panel.Panel(root)
-        names = [window.tabs.tab(index, "text") for index in range(window.tabs.index("end"))]
-        assert names == ["Voice", "Screen", "Search", "Config", "Status"]
-    finally:
-        root.destroy()
+def test_every_section_is_present(window):
+    names = [window.nav.item(index).text() for index in range(window.nav.count())]
+    assert names == ["Overview", "Voice", "Screen", "Search", "Settings"]
+    assert window.pages.count() == len(names)
+    window.nav.setCurrentRow(3)
+    assert window.pages.currentIndex() == 3
 
 
-@needs_display
-def test_saving_a_setting_writes_it_to_the_settings_file():
-    import tkinter as tk
-
-    root = tk.Tk()
-    try:
-        window = panel.Panel(root)
-        window.whisper_choice.set("whisper-small-int8-ov")
-        window.save_whisper()
-        assert config.load()["whisper_model"] == "whisper-small-int8-ov"
-        window.cache_var.set(True)
-        window.save_flag("model_cache", window.cache_var)
-        assert config.load()["model_cache"] is True
-    finally:
-        root.destroy()
+def test_saving_a_setting_writes_it_to_the_settings_file(window):
+    window.whisper_choice.addItem("whisper-small-int8-ov")
+    window.whisper_choice.setCurrentText("whisper-small-int8-ov")
+    window.save_whisper()
+    assert config.load()["whisper_model"] == "whisper-small-int8-ov"
+    window.cache_box.setChecked(True)
+    assert config.load()["model_cache"] is True
 
 
-@needs_display
-def test_an_overriding_variable_is_reported_to_the_user(monkeypatch):
+def test_the_appearance_choice_is_saved_and_applied(window, app):
+    window.theme_choice.setCurrentText("Light")
+    assert config.load()["theme"] == "light"
+    assert theme.current() is theme.LIGHT
+    assert theme.LIGHT.window in app.styleSheet()
+    window.theme_choice.setCurrentText("Dark")
+    assert theme.current() is theme.DARK
+
+
+def test_an_overriding_variable_is_reported_to_the_user(monkeypatch, window):
     """A toggle that silently does nothing is the worst possible control."""
-    import tkinter as tk
-
     monkeypatch.setenv("INTEL_NPU_TOOLS_TURBO", "1")
-    root = tk.Tk()
-    try:
-        window = panel.Panel(root)
-        window._refresh_overrides()
-        assert "INTEL_NPU_TOOLS_TURBO" in window.override_note.cget("text")
-    finally:
-        root.destroy()
+    window._refresh_overrides()
+    assert "INTEL_NPU_TOOLS_TURBO" in window.override_note.text()
+    assert not window.override_note.isHidden()
 
 
-@needs_display
-def test_a_failing_worker_reaches_the_user_instead_of_vanishing(monkeypatch):
+def test_a_failing_worker_reaches_the_user_instead_of_vanishing(app, window, errors):
     """An exception on a worker thread would otherwise be lost silently."""
-    import tkinter as tk
 
-    root = tk.Tk()
-    try:
-        window = panel.Panel(root)
-        shown: list = []
-        monkeypatch.setattr(panel.messagebox, "showerror", lambda title, message: shown.append((title, message)))
+    def explode():
+        raise RuntimeError("the NPU said no")
 
-        def explode():
-            raise RuntimeError("the NPU said no")
-
-        window._run("Doing a thing", explode)
-        assert pump(root, lambda: bool(shown)), "the failure never reached the user"
-        assert shown and "the NPU said no" in shown[0][1]
-        assert "failed" in window.status.get()
-    finally:
-        root.destroy()
+    window._run("Doing a thing", explode)
+    assert pump(app, lambda: bool(errors)), "the failure never reached the user"
+    assert "the NPU said no" in errors[0][1]
+    assert "failed" in window.status()
 
 
-@needs_display
-def test_a_successful_worker_reports_its_duration():
-    import tkinter as tk
-
-    root = tk.Tk()
-    try:
-        window = panel.Panel(root)
-        received: list = []
-        window._run("Counting", lambda: 41 + 1, received.append)
-        assert pump(root, lambda: bool(received)), "the result never arrived"
-        assert received == [42]
-        assert "done in" in window.status.get()
-    finally:
-        root.destroy()
+def test_a_successful_worker_reports_its_duration(app, window):
+    received: list = []
+    window._run("Counting", lambda: 41 + 1, received.append)
+    assert pump(app, lambda: bool(received)), "the result never arrived"
+    assert received == [42]
+    assert "done in" in window.status()
+    assert window.busy.isHidden()
 
 
-@needs_display
-def test_widget_updates_happen_on_the_main_thread():
-    """Tk is not thread-safe; a worker touching widgets directly crashes at random.
+def test_widget_updates_happen_on_the_main_thread(app, window):
+    """Qt widgets are not thread-safe; a worker touching one crashes at random."""
+    main = threading.get_ident()
+    seen: list = []
+    worker_thread: list = []
 
-    The worker below records which thread the callback runs on, which must be
-    the one running the event loop rather than the thread that did the work.
-    """
-    import threading
-    import tkinter as tk
+    def work():
+        worker_thread.append(threading.get_ident())
 
-    root = tk.Tk()
-    try:
-        window = panel.Panel(root)
-        main = threading.get_ident()
-        seen: list = []
-        window._run("Checking threads", threading.get_ident, seen.append)
-        assert pump(root, lambda: bool(seen)), "the callback never ran"
-        assert seen and seen[0] != main, "the work itself must not run on the main thread"
-        assert threading.get_ident() == main
-    finally:
-        root.destroy()
+    window._run("Checking threads", work, lambda _: seen.append(threading.get_ident()))
+    assert pump(app, lambda: bool(seen)), "the callback never ran"
+    assert worker_thread[0] != main, "the work itself must not run on the main thread"
+    assert seen[0] == main, "the result must be delivered on the main thread"
 
 
-@needs_display
-def test_a_failed_transcription_re_enables_the_record_button(monkeypatch):
+def test_a_failed_transcription_re_enables_the_record_button(app, window):
     """One transient failure used to disable recording for the window's lifetime."""
-    import tkinter as tk
+    window.record_button.setEnabled(False)
 
-    root = tk.Tk()
-    try:
-        window = panel.Panel(root)
-        monkeypatch.setattr(panel.messagebox, "showerror", lambda *a, **k: None)
-        window.record_button.configure(state="disabled")
-        restored: list = []
+    def explode():
+        raise RuntimeError("no microphone")
 
-        def explode():
-            raise RuntimeError("no microphone")
-
-        window._run("Transcribing", explode, always=lambda: restored.append(
-            window.record_button.configure(state="normal")
-        ))
-        assert pump(root, lambda: bool(restored)), "the always callback never ran"
-        assert str(window.record_button["state"]) == "normal"
-    finally:
-        root.destroy()
+    window._run("Transcribing", explode, always=lambda: window.record_button.setEnabled(True))
+    assert pump(app, lambda: window.record_button.isEnabled()), "the always callback never ran"
 
 
-@needs_display
-def test_always_runs_even_when_the_result_handler_raises(monkeypatch):
+def test_always_runs_even_when_the_result_handler_raises(app, errors):
     """A bug in a done callback must not strand the window in a disabled state."""
-    import tkinter as tk
+    runner = TaskRunner(on_error=lambda title, message: errors.append(message))
+    cleaned: list = []
 
-    root = tk.Tk()
+    def broken(_result):
+        raise ValueError("bad handler")
+
+    runner.run("Working", lambda: 1, broken, lambda: cleaned.append(True))
+    assert pump(app, lambda: bool(cleaned)), "cleanup was skipped when done raised"
+    assert errors and "bad handler" in errors[0]
+
+
+def test_search_results_link_to_their_files(window):
+    window._show_hits(
+        [{"path": "/tmp/a report's.pdf", "score": 0.5, "start_line": 1, "end_line": 3, "text": "hello <b>"}]
+    )
+    html = window.search_out.toHtml()
+    assert "report" in html
+    assert "file:///tmp/a%20report%27s.pdf" in html
+    assert "&lt;b&gt;" in html, "snippets must be escaped, not rendered as markup"
+
+
+def test_the_speech_app_enables_recording_only_once_ready(app):
+    window = speech_app.SpeechApp(on_error=lambda *_: None, load_model=False)
     try:
-        window = panel.Panel(root)
-        monkeypatch.setattr(panel.messagebox, "showerror", lambda *a, **k: None)
-        cleaned: list = []
-
-        def broken(_result):
-            raise ValueError("bad handler")
-
-        window._run("Working", lambda: 1, broken, lambda: cleaned.append(True))
-        assert pump(root, lambda: bool(cleaned)), "cleanup was skipped when done raised"
+        assert not window.record_button.isEnabled()
+        window.ready()
+        assert window.record_button.isEnabled()
+        assert window.state.text() == "Ready"
     finally:
-        root.destroy()
+        window.close()
+
+
+def test_the_ocr_window_shows_the_text_and_its_copy_state(app):
+    window = ocr_app.ResultWindow({"text": "Parts list", "npu_regions": 3}, None, "wl-copy")
+    try:
+        assert window.text.toPlainText() == "Parts list"
+        assert window.state.text() == "Copied to clipboard"
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("portal, scheme, expected", [
+    (1, "light", "dark"),   # the portal wins over Qt, which misreports KDE as light
+    (2, "dark", "light"),
+    (0, "light", "light"),  # no portal preference: fall back to Qt
+    (0, "dark", "dark"),
+])
+def test_system_appearance_follows_the_desktop_portal(app, monkeypatch, portal, scheme, expected):
+    from PySide6.QtCore import Qt
+
+    config.update("theme", "system")
+    monkeypatch.setattr(theme, "_portal_scheme", lambda: portal)
+    monkeypatch.setattr(
+        app.styleHints(), "colorScheme",
+        lambda: Qt.ColorScheme.Light if scheme == "light" else Qt.ColorScheme.Dark,
+        raising=False,
+    )
+    assert theme.current().name == expected

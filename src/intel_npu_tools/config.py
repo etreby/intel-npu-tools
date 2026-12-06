@@ -53,6 +53,7 @@ ENVIRONMENT = {
     "whisper_model": "INTEL_NPU_TOOLS_WHISPER_MODEL",
     "model_cache": "INTEL_NPU_TOOLS_MODEL_CACHE",
     "turbo": "INTEL_NPU_TOOLS_TURBO",
+    "theme": "INTEL_NPU_TOOLS_THEME",
 }
 _TRUTHY = {"1", "true", "yes", "on"}
 

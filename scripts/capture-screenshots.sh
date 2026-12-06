@@ -1,7 +1,7 @@
 #!/bin/bash
 # Capture the application screenshots used in the README.
 #
-# Runs each window on a virtual display rather than the real one, so
+# Renders each window with Qt's offscreen platform rather than on screen, so
 # regenerating the images never steals focus from whoever is running it and the
 # result does not depend on their wallpaper, panel or window decorations. The
 # images are therefore reproducible, which is the point: a screenshot that
@@ -23,49 +23,53 @@ if [ -z "$DATA_DIR" ]; then
   fi
 fi
 VENV="$DATA_DIR/venv"
-# The panel asks for 940x680; matching the screen to it avoids a dead border.
-WIDTH=940
-HEIGHT=680
+PYTHON="${PYTHON:-$VENV/bin/python}"
+[[ -x "$PYTHON" ]] || { echo "No Python at $PYTHON; run install.sh first or set PYTHON." >&2; exit 1; }
 
-for tool in xvfb-run ffmpeg; do
-  command -v "$tool" >/dev/null || { echo "$tool is required." >&2; exit 1; }
-done
-[[ -x "$VENV/bin/python" ]] || { echo "No environment at $VENV; run install.sh first." >&2; exit 1; }
-
-mkdir -p "$OUTPUT"
-
-# Capture one window: start it, let it settle and finish any first load, grab a
-# single frame, then stop it.
-capture() {
-  local name="$1" tab="$2" settle="$3"
-  echo "Capturing $name…"
-  xvfb-run -a --server-args="-screen 0 ${WIDTH}x${HEIGHT}x24" bash -c "
-    ${VENV}/bin/python - <<'PY' &
-import tkinter as tk
-from intel_npu_tools.panel import Panel
-root = tk.Tk()
-panel = Panel(root)
-panel.tabs.select(${tab})
-root.mainloop()
-PY
-    APP=\$!
-    sleep ${settle}
-    ffmpeg -loglevel error -y -f x11grab -video_size ${WIDTH}x${HEIGHT} -draw_mouse 0 -i \$DISPLAY -frames:v 1 '${OUTPUT}/${name}.png'
-    kill \$APP 2>/dev/null || true
-    wait \$APP 2>/dev/null || true
-  "
-}
-
-# The NPU needs the render group, and the status tab queries the device.
+# The NPU needs the render group, and the overview queries the device.
 if ! id -nG | tr ' ' '\n' | grep -qx render; then
-  echo "Not in the render group; the status panel will show no NPU." >&2
+  echo "Not in the render group; the overview will show no NPU." >&2
 fi
 
-capture panel-voice 0 6
-capture panel-search 2 6
-capture panel-config 3 6
-capture panel-status 4 9
+mkdir -p "$OUTPUT"
+# Qt renders offscreen, so no display, compositor or wallpaper is involved and
+# the images come out identical on any machine. The theme is pinned to dark so
+# the README does not change with whoever regenerated it.
+QT_QPA_PLATFORM=offscreen INTEL_NPU_TOOLS_THEME="${THEME:-dark}" \
+  PYTHONPATH="$PROJECT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" - "$OUTPUT" <<'PY'
+import sys
+import time
 
-echo
-echo "Wrote:"
-find "$OUTPUT" -name "*.png" | sort | sed 's/^/  /'
+from intel_npu_tools import panel, speech_app
+
+output = sys.argv[1]
+app = panel.application()
+
+
+def settle(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.02)
+
+
+window = panel.Panel()
+window.resize(1060, 720)
+window.show()
+settle(1)
+deadline = time.monotonic() + 30
+while window.tasks.running and time.monotonic() < deadline:
+    settle(0.2)
+for index, name in enumerate(panel.SECTIONS):
+    window.nav.setCurrentRow(index)
+    settle(0.4)
+    window.grab().save(f"{output}/panel-{name.lower()}.png")
+    print(f"  panel-{name.lower()}.png")
+
+speech = speech_app.SpeechApp(load_model=False)
+speech.ready()
+speech.show()
+settle(0.4)
+speech.grab().save(f"{output}/speech.png")
+print("  speech.png")
+PY

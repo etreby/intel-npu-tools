@@ -29,6 +29,9 @@ dependencies = [
   "openvino-genai~=2026.2.1",
   "openvino-tokenizers~=2026.2.1",
   "pillow>=10",
+  # The Qt widget modules only; the full PySide6 adds about 150 MB of
+  # WebEngine, 3D and multimedia modules these windows never import.
+  "PySide6-Essentials>=6.8",
 ]
 
 [project.optional-dependencies]
