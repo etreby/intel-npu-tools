@@ -26,8 +26,10 @@ class FakePipeline:
         return self._vector(text)
 
 
-def build_index(db_path: Path) -> SemanticIndex:
-    return SemanticIndex(db_path, pipeline_factory=FakePipeline)
+def build_index(db_path: Path, document_reader=None) -> SemanticIndex:
+    return SemanticIndex(
+        db_path, pipeline_factory=FakePipeline, document_reader=document_reader
+    )
 
 
 def test_chunk_text_tracks_lines():
@@ -520,3 +522,70 @@ def test_reranking_is_off_unless_asked_for(tmp_path):
     index.index(str(_corpus(tmp_path)))
     results = index.search("engine", limit=3)
     assert results and all("rerank_score" not in hit for hit in results)
+
+
+class FakeReader:
+    """Stands in for LiteParse: returns fixed Markdown, records what it read."""
+
+    def __init__(self, text="# Manual\n\nThe engine needs oil.\n", fail=()):
+        self.text = text
+        self.fail = set(fail)
+        self.calls = []
+
+    def __call__(self, path):
+        self.calls.append(Path(path).name)
+        if Path(path).name in self.fail:
+            raise RuntimeError("damaged file")
+        return self.text
+
+
+def test_documents_are_skipped_without_a_reader(tmp_path: Path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "scan.pdf").write_bytes(b"%PDF-1.4 fake")
+    (folder / "notes.txt").write_text("apple\n")
+    result = build_index(tmp_path / "i.sqlite3").index(str(folder))
+    assert result["files_seen"] == 1
+    assert result["documents_enabled"] is False
+
+
+def test_documents_are_converted_and_searchable(tmp_path: Path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "manual.pdf").write_bytes(b"%PDF-1.4 fake")
+    (folder / "photo.JPG").write_bytes(b"fake")
+    (folder / "fruit.txt").write_text("Apples and pears.\n")
+    reader = FakeReader()
+    index = build_index(tmp_path / "i.sqlite3", document_reader=reader)
+
+    result = index.index(str(folder))
+    assert result["files_updated"] == 3
+    assert result["documents_read"] == 2
+    assert sorted(reader.calls) == ["manual.pdf", "photo.JPG"]
+    assert index.search("engine", limit=1)[0]["path"].endswith(("manual.pdf", "photo.JPG"))
+
+    # Unchanged documents are not converted again.
+    reader.calls.clear()
+    assert index.index(str(folder))["files_unchanged"] == 3
+    assert reader.calls == []
+
+
+def test_a_failing_document_is_reported_and_does_not_stop_the_run(tmp_path: Path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "bad.pdf").write_bytes(b"x")
+    (folder / "good.pdf").write_bytes(b"y")
+    reader = FakeReader(fail={"bad.pdf"})
+    result = build_index(tmp_path / "i.sqlite3", document_reader=reader).index(str(folder))
+    assert result["files_updated"] == 1
+    assert len(result["document_failures"]) == 1
+    assert "bad.pdf" in result["document_failures"][0]
+
+
+def test_large_documents_use_their_own_size_cap(tmp_path: Path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    big = folder / "scan.pdf"
+    big.write_bytes(b"0" * (semantic.MAX_FILE_BYTES + 1))
+    assert [p.name for p in iter_text_files(folder, documents=True)] == ["scan.pdf"]
+    assert list(iter_text_files(folder)) == []

@@ -13,6 +13,7 @@ from typing import Callable, Iterable, Iterator
 
 import numpy as np
 
+from .documents import DOCUMENT_SUFFIXES, MAX_DOCUMENT_BYTES, DocumentReader, default_reader
 from .paths import EMBEDDING_MODEL, RERANK_MODEL, SEMANTIC_DB
 from .runtime import npu_properties
 
@@ -162,14 +163,20 @@ def chunk_text(
     return chunks
 
 
-def _is_indexable(path: Path) -> bool:
+def _is_document(path: Path) -> bool:
+    return path.suffix.lower() in DOCUMENT_SUFFIXES
+
+
+def _is_indexable(path: Path, documents: bool = False) -> bool:
     try:
-        return (
-            path.is_file()
-            and not path.is_symlink()
-            and path.suffix.lower() in TEXT_SUFFIXES
-            and path.stat().st_size <= MAX_FILE_BYTES
-        )
+        if not path.is_file() or path.is_symlink():
+            return False
+        suffix = path.suffix.lower()
+        if suffix in TEXT_SUFFIXES:
+            return path.stat().st_size <= MAX_FILE_BYTES
+        if documents and suffix in DOCUMENT_SUFFIXES:
+            return path.stat().st_size <= MAX_DOCUMENT_BYTES
+        return False
     except OSError:
         return False
 
@@ -212,10 +219,13 @@ def _living_device(directory: Path) -> int | None:
     return None
 
 
-def iter_text_files(root: Path) -> Iterable[Path]:
-    """Yield indexable files below root. SKIP_DIRS applies to root's descendants only."""
+def iter_text_files(root: Path, documents: bool = False) -> Iterable[Path]:
+    """Yield indexable files below root. SKIP_DIRS applies to root's descendants only.
+
+    With documents=True, PDFs, Office files and images are included as well.
+    """
     if root.is_file():
-        if _is_indexable(root):
+        if _is_indexable(root, documents):
             yield root.resolve()
         return
     for directory, subdirectories, filenames in os.walk(root, followlinks=False):
@@ -228,7 +238,7 @@ def iter_text_files(root: Path) -> Iterable[Path]:
         )
         for name in sorted(filenames):
             path = Path(directory) / name
-            if _is_indexable(path):
+            if _is_indexable(path, documents):
                 yield path.resolve()
 
 
@@ -278,10 +288,20 @@ class SemanticIndex:
         db_path: Path = SEMANTIC_DB,
         pipeline_factory: Callable = embedding_pipeline,
         rerank_factory: Callable | None = None,
+        document_reader: DocumentReader | None | str = "default",
     ):
         self.db_path = Path(db_path)
         self.pipeline_factory = pipeline_factory
         self.rerank_factory = rerank_factory
+        # "default" resolves lazily so constructing an index never imports
+        # LiteParse; None disables document indexing outright.
+        self._document_reader = document_reader
+
+    @property
+    def document_reader(self) -> DocumentReader | None:
+        if self._document_reader == "default":
+            self._document_reader = default_reader()
+        return self._document_reader
 
     def _rerank_available(self) -> bool:
         """An injected factory means available; otherwise ask the filesystem.
@@ -340,8 +360,11 @@ class SemanticIndex:
         root = Path(value).expanduser().resolve()
         if not root.exists():
             return self._forget(root)
-        files = list(iter_text_files(root))
+        reader = self.document_reader
+        files = list(iter_text_files(root, documents=reader is not None))
         updated = skipped = rechunked = chunks_added = 0
+        documents_read = 0
+        document_failures: list[str] = []
         with _connect(self.db_path) as db:
             for path in files:
                 stat = path.stat()
@@ -354,10 +377,18 @@ class SemanticIndex:
                         continue
                     # Unchanged on disk, but chunked by an older release.
                     rechunked += 1
-                try:
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
+                if _is_document(path):
+                    try:
+                        text = reader(path)
+                    except Exception as error:  # a bad PDF must not stop the run
+                        document_failures.append(f"{path}: {type(error).__name__}: {error}")
+                        continue
+                    documents_read += 1
+                else:
+                    try:
+                        text = path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
                 pieces = chunk_text(text)
                 if not pieces:
                     continue
@@ -390,7 +421,11 @@ class SemanticIndex:
             "root": str(root), "files_seen": len(files), "files_updated": updated,
             "files_unchanged": skipped, "files_removed": removed,
             "files_rechunked": rechunked, "chunks_added": chunks_added, "device": "NPU",
+            "documents_read": documents_read,
+            "documents_enabled": reader is not None,
         }
+        if document_failures:
+            result["document_failures"] = document_failures[:20]
         if rechunked:
             result["rebuilt"] = (
                 f"Chunking changed in this release, so {rechunked} unmodified file(s) under this "
@@ -404,6 +439,11 @@ class SemanticIndex:
                 f"({', '.join(sorted(WEIGHT_SUFFIXES))}), and files over "
                 f"{MAX_FILE_BYTES // (1024 * 1024)} MiB are skipped."
             )
+            if reader is None:
+                result["warning"] += (
+                    " PDFs, Office files and images are indexed only when the optional "
+                    "'documents' extra (LiteParse) is installed."
+                )
         return result
 
     def search(

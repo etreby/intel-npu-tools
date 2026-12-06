@@ -39,7 +39,17 @@ Excluded directory names are matched only *below* the path you index, never agai
 
 A directory containing model weights (`.bin`, `.gguf`, `.onnx`, `.pt`, `.pth`, `.safetensors`) is skipped whole, along with everything beneath it. Weights themselves are already excluded by extension, but the files that ship beside them are not: tokenizer vocabularies and merge tables are `.json` and `.txt`, and OpenVINO IR graphs are `.xml`. Indexing a single Whisper directory would otherwise add several megabytes of machine-generated data to every search. Keying on the weights rather than on a directory name means a source directory named `models/` is indexed like any other. The one cost is that a source directory holding a stray `.bin` — a firmware blob, say — is skipped too.
 
-When a run finds nothing eligible, the result carries a `warning` field naming the supported suffixes and exclusions rather than silently reporting zero files.
+### Documents and scans (optional)
+
+With the `documents` extra installed (`pip install 'intel-arrow-lake-npu-tools[documents]'`), the indexer also reads PDF, DOCX, XLSX, PPTX and image files. [LiteParse](https://github.com/run-llama/liteparse) converts each one to Markdown, keeping headings and tables, and that Markdown is then chunked and embedded on the NPU like any other file. Search results cite line numbers in the extracted Markdown, not page numbers.
+
+- Born-digital PDFs use their text layer, so conversion is fast and exact.
+- Scanned pages and images need OCR. Run `lit models pull ocria-nano` once to use LlamaIndex's OCRia-nano-1. It has 8.1M parameters, runs on the CPU, and has separate readers for Latin, CJK, Arabic/Hebrew and about 17 other scripts. Without it, LiteParse uses Tesseract. In testing on a 5-page Arabic scan, OCRia-nano took 0.9 s and Tesseract took 51 s. OCRia-nano kept the reading order better but misread more individual letters. Its weights carry their own licence (a modified Open RAIL-M, free for commercial use only below a revenue threshold), so they are never bundled here; read the licence in the downloaded package.
+- OCR stays on the CPU on purpose. At a few million parameters, the NPU's fixed cost per inference is larger than the work itself.
+- Documents are capped at 64 MiB and 300 pages. A file that fails to convert is listed in the result's `document_failures` and indexing continues.
+- Unchanged documents are not converted again: like text files, they are skipped when their size and modification time match the index.
+
+, the result carries a `warning` field naming the supported suffixes and exclusions rather than silently reporting zero files.
 
 The SQLite database is stored at `~/.local/share/intel-npu-tools/semantic-index.sqlite3`. Only index directories you intend an AI agent to search. Indexed chunks persist locally until the database or toolkit data directory is removed.
 

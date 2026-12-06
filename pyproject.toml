@@ -31,6 +31,12 @@ dependencies = [
   "pillow>=10",
 ]
 
+[project.optional-dependencies]
+# PDF, Office and image indexing for semantic search. LiteParse is Apache-2.0;
+# the OCRia-nano-1 weights it can use are pulled separately by the user
+# (`lit models pull ocria-nano`) under their own licence and are never shipped here.
+documents = ["liteparse>=2.22"]
+
 [project.urls]
 Homepage = "https://github.com/etreby/intel-npu-tools"
 Issues = "https://github.com/etreby/intel-npu-tools/issues"

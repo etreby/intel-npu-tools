@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Semantic search can index PDFs, Word, Excel and PowerPoint files, and images (`.pdf .docx .xlsx .pptx .png .jpg .jpeg .tif .tiff .webp .bmp`). Install the optional extra (`pip install 'intel-arrow-lake-npu-tools[documents]'`) to enable it. LiteParse turns each file into Markdown, which is then chunked and embedded on the NPU like any text file. Born-digital PDFs use their own text layer. Scanned pages and images are read by OCRia-nano-1 if you have run `lit models pull ocria-nano`, and by Tesseract otherwise. Without LiteParse, documents are skipped and nothing else changes. Documents have their own 64 MiB size cap and a 300-page limit. A file that fails to convert is listed in `document_failures` and does not stop the run. OCR runs on the CPU: models this small run slower on the NPU, where each inference carries a fixed overhead.
+
 ### Fixed
 
 - Arabic text recognition would never have worked on openSUSE. The RPM recommended `tesseract-ocr-traineddata-arabic`, and openSUSE names its language data by the three-letter code, so the correct name is `tesseract-ocr-traineddata-ara`. A weak dependency that matches nothing is not an error: zypper drops it in silence and reports a successful install, so the package looked correct and the feature was simply absent.
