@@ -24,7 +24,28 @@ jobs:
       - name: Verify the MCP entry point imports
         # OpenVINO is not installed here, so this also proves the heavy
         # inference imports stay lazy and the server starts on any machine.
-        run: PYTHONPATH=src python -c "from intel_npu_tools import mcp_server, ocr, audio, info, semantic, runtime, context_filter, rerank, config, desktop, panel"
+        # Qt is not installed either: these are the headless modules.
+        run: PYTHONPATH=src python -c "from intel_npu_tools import mcp_server, ocr, audio, info, semantic, runtime, context_filter, rerank, config, desktop, documents"
+      - name: Without Qt, the windows explain instead of crashing
+        run: |
+          set +e
+          out=$(PYTHONPATH=src python -c "import intel_npu_tools.panel" 2>&1)
+          status=$?
+          set -e
+          [ "$status" -ne 0 ] || { echo "panel imported without Qt"; exit 1; }
+          printf '%s\n' "$out" | grep -q "pip install 'intel-npu-tools\[gui\]'" || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out" | grep -q Traceback && { printf '%s\n' "$out"; exit 1; } || true
+      - name: Run the window tests with Qt
+        # Qt's offscreen platform needs no display. The libraries are the few
+        # system ones the PySide6 wheel does not bundle. -rs prints skips, and
+        # the grep fails the step if the panel tests were skipped, which is
+        # how they went unrun while Qt was absent.
+        run: |
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          python -m pip install "PySide6-Essentials>=6.8"
+          QT_QPA_PLATFORM=offscreen PYTHONPATH=src pytest -q -rs tests/test_panel.py | tee /tmp/qt-tests.log
+          ! grep -q SKIPPED /tmp/qt-tests.log
+          QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -c "from intel_npu_tools import panel, speech_app, ocr_app"
       - name: Validate desktop entries and build a package
         run: |
           sudo apt-get install -y desktop-file-utils librsvg2-bin

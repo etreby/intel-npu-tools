@@ -63,12 +63,25 @@ option states what it measured, so the trade is visible before it is made.
 
 ![Settings: appearance, speech model, compiled-model caching and turbo](docs/images/panel-settings.png)
 
-The dictation app opened by the keyboard shortcut uses the same design.
+The two quick-launch windows share the design. Dictation is one button whose
+transcript goes straight to the clipboard; screenshot OCR shows the selected
+region beside its text.
 
 ![Speech to Text: one button, transcript copied to the clipboard](docs/images/speech.png)
 
+![Screenshot OCR: the captured region beside the recognised text](docs/images/ocr.png)
+
+Every window follows the desktop's light or dark preference.
+
+![Overview in the light theme](docs/images/panel-overview-light.png)
+
+Everything in these images is real output from an Arrow Lake NPU: the transcript
+is Whisper's reading of a synthesised voice clip, mistakes included, and the
+search results come from this repository's documentation. A `-light` variant of
+each image sits beside it in `docs/images`.
+
 Regenerate these with `scripts/capture-screenshots.sh`. It renders each window
-offscreen, so the images do not depend on anyone's wallpaper or theme and
+offscreen into a throwaway data directory, so the images do not depend on anyone's wallpaper, theme or files and
 stay reproducible as the interface changes.
 
 ## Install from a package
