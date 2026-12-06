@@ -112,7 +112,7 @@ mkdir -p "$DATA_DIR"
 # network for the toolkit itself — only for its published dependencies.
 # [gui] brings Qt for the desktop windows; the packages that install this
 # script are the desktop ones, so the windows are always wanted here.
-"$VENV/bin/python" -m pip install --quiet "$LIBDIR[gui]"
+"$VENV/bin/python" -m pip install --quiet "${LIBDIR}[gui]"
 
 DOWNLOAD_ARGUMENTS=()
 $WITH_RERANKER && DOWNLOAD_ARGUMENTS+=(--with-reranker)
