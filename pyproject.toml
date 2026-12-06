@@ -29,6 +29,9 @@ dependencies = [
   "openvino-genai~=2026.2.1",
   "openvino-tokenizers~=2026.2.1",
   "pillow>=10",
+  "pypdf>=5.0.0",
+  "python-docx>=1.1.0",
+  "python-pptx>=1.0.0",
 ]
 
 [project.optional-dependencies]
@@ -53,6 +56,7 @@ intel-npu-ocr = "intel_npu_tools.ocr_app:main"
 intel-npu-speech = "intel_npu_tools.speech_app:main"
 intel-npu-search = "intel_npu_tools.semantic:main"
 intel-npu-panel = "intel_npu_tools.panel:main"
+intel-npu-transcribe = "intel_npu_tools.transcribe:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

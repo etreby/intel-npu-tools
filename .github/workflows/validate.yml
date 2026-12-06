@@ -19,13 +19,13 @@ jobs:
         run: python -m compileall -q src tests scripts
       - name: Run unit tests
         run: |
-          python -m pip install pytest build twine numpy "mcp>=2,<3"
+          python -m pip install pytest build twine numpy "mcp>=2,<3" "pypdf>=5.0.0" "python-docx>=1.1.0" "python-pptx>=1.0.0"
           PYTHONPATH=src pytest -q
       - name: Verify the MCP entry point imports
         # OpenVINO is not installed here, so this also proves the heavy
         # inference imports stay lazy and the server starts on any machine.
         # Qt is not installed either: these are the headless modules.
-        run: PYTHONPATH=src python -c "from intel_npu_tools import mcp_server, ocr, audio, info, semantic, runtime, context_filter, rerank, config, desktop, documents"
+        run: PYTHONPATH=src python -c "from intel_npu_tools import mcp_server, ocr, audio, info, semantic, runtime, context_filter, rerank, transcribe, config, desktop, documents"
       - name: Without Qt, the windows explain instead of crashing
         run: |
           set +e

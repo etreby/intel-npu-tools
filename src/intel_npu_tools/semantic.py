@@ -24,6 +24,7 @@ TEXT_SUFFIXES = {
     ".py", ".rb", ".rs", ".rst", ".sh", ".sql", ".toml", ".ts", ".tsx",
     ".txt", ".xml", ".yaml", ".yml",
 }
+OFFICE_SUFFIXES = {".pdf", ".docx", ".pptx"}
 # Matched only against directories below the indexed root, never against its
 # ancestors.
 SKIP_DIRS = {
@@ -38,6 +39,7 @@ SKIP_DIRS = {
 # are .json/.txt/.xml and so pass TEXT_SUFFIXES on their own.
 WEIGHT_SUFFIXES = {".bin", ".gguf", ".onnx", ".pt", ".pth", ".safetensors"}
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_OFFICE_FILE_BYTES = 25 * 1024 * 1024
 # The pipeline truncates at 512 tokens, so chunks are kept short enough that
 # their tail still reaches the model. See docs/SEMANTIC_SEARCH.md.
 TARGET_CHUNK_CHARS = 1200
@@ -167,14 +169,19 @@ def _is_document(path: Path) -> bool:
     return path.suffix.lower() in DOCUMENT_SUFFIXES
 
 
-def _is_indexable(path: Path, documents: bool = False) -> bool:
+def _is_indexable(path: Path, include_office: bool = True, documents: bool = False) -> bool:
+    """Text files always; office files (pypdf/python-docx/python-pptx) unless
+    include_office is False; images and spreadsheets only with documents=True,
+    which means a LiteParse reader is available."""
     try:
         if not path.is_file() or path.is_symlink():
             return False
         suffix = path.suffix.lower()
         if suffix in TEXT_SUFFIXES:
             return path.stat().st_size <= MAX_FILE_BYTES
-        if documents and suffix in DOCUMENT_SUFFIXES:
+        if include_office and suffix in OFFICE_SUFFIXES:
+            return path.stat().st_size <= max(MAX_OFFICE_FILE_BYTES, MAX_DOCUMENT_BYTES if documents else 0)
+        if documents and suffix in DOCUMENT_SUFFIXES and suffix not in OFFICE_SUFFIXES:
             return path.stat().st_size <= MAX_DOCUMENT_BYTES
         return False
     except OSError:
@@ -219,13 +226,14 @@ def _living_device(directory: Path) -> int | None:
     return None
 
 
-def iter_text_files(root: Path, documents: bool = False) -> Iterable[Path]:
+def iter_text_files(root: Path, include_office: bool = True, documents: bool = False) -> Iterable[Path]:
     """Yield indexable files below root. SKIP_DIRS applies to root's descendants only.
 
-    With documents=True, PDFs, Office files and images are included as well.
+    include_office covers PDF, DOCX and PPTX through the built-in extractors.
+    documents=True (a LiteParse reader is available) adds images and XLSX.
     """
     if root.is_file():
-        if _is_indexable(root, documents):
+        if _is_indexable(root, include_office=include_office, documents=documents):
             yield root.resolve()
         return
     for directory, subdirectories, filenames in os.walk(root, followlinks=False):
@@ -238,7 +246,7 @@ def iter_text_files(root: Path, documents: bool = False) -> Iterable[Path]:
         )
         for name in sorted(filenames):
             path = Path(directory) / name
-            if _is_indexable(path, documents):
+            if _is_indexable(path, include_office=include_office, documents=documents):
                 yield path.resolve()
 
 
@@ -356,12 +364,17 @@ class SemanticIndex:
             ),
         }
 
-    def index(self, value: str) -> dict:
+    def index(
+        self,
+        value: str,
+        include_office: bool = True,
+        include_media: bool = False,
+    ) -> dict:
         root = Path(value).expanduser().resolve()
         if not root.exists():
             return self._forget(root)
         reader = self.document_reader
-        files = list(iter_text_files(root, documents=reader is not None))
+        files = list(iter_text_files(root, include_office=include_office, documents=reader is not None))
         updated = skipped = rechunked = chunks_added = 0
         documents_read = 0
         document_failures: list[str] = []
@@ -377,14 +390,32 @@ class SemanticIndex:
                         continue
                     # Unchanged on disk, but chunked by an older release.
                     rechunked += 1
-                if _is_document(path):
+                suffix = path.suffix.lower()
+                text = None
+                if reader is not None and (suffix in DOCUMENT_SUFFIXES and (include_office or suffix not in OFFICE_SUFFIXES)):
+                    # LiteParse first: it OCRs scanned pages and keeps tables.
                     try:
-                        text = reader(path)
-                    except Exception as error:  # a bad PDF must not stop the run
+                        text = reader(path) or None  # empty output: let the extractor try
+                        if text is not None:
+                            documents_read += 1
+                    except Exception as error:  # a bad file must not stop the run
                         document_failures.append(f"{path}: {type(error).__name__}: {error}")
+                        text = None
+                if text is None and suffix in OFFICE_SUFFIXES:
+                    # Built-in extractors: the baseline, and the fallback when
+                    # LiteParse is absent or failed on this file.
+                    from .extractors import DocumentExtractor
+
+                    try:
+                        sections = DocumentExtractor.extract_text(path)
+                    except Exception:
+                        sections = []
+                    if not sections:
                         continue
-                    documents_read += 1
-                else:
+                    text = "\n\n".join(section_text for _, section_text in sections)
+                elif text is None and suffix in DOCUMENT_SUFFIXES:
+                    continue
+                elif text is None:
                     try:
                         text = path.read_text(encoding="utf-8", errors="replace")
                     except OSError:
@@ -432,9 +463,10 @@ class SemanticIndex:
                 "root were re-embedded. Other indexed roots are untouched until you index them."
             )
         if not files:
+            all_suffixes = sorted(TEXT_SUFFIXES | (OFFICE_SUFFIXES if include_office else set()))
             result["warning"] = (
                 f"No indexable files found under {root}. Supported suffixes are "
-                f"{', '.join(sorted(TEXT_SUFFIXES))}; directories named "
+                f"{', '.join(all_suffixes)}; directories named "
                 f"{', '.join(sorted(SKIP_DIRS))}, directories holding model weights "
                 f"({', '.join(sorted(WEIGHT_SUFFIXES))}), and files over "
                 f"{MAX_FILE_BYTES // (1024 * 1024)} MiB are skipped."
@@ -522,8 +554,12 @@ class SemanticIndex:
 def main():
     parser = argparse.ArgumentParser(description="Private semantic search using Intel AI Boost")
     sub = parser.add_subparsers(dest="command", required=True)
-    index_parser = sub.add_parser("index", help="Index a text file or directory")
+    index_parser = sub.add_parser("index", help="Index a text or office file or directory")
     index_parser.add_argument("path")
+    index_parser.add_argument(
+        "--no-office", dest="include_office", action="store_false", default=True,
+        help="Exclude office documents (.pdf, .docx, .pptx)",
+    )
     search_parser = sub.add_parser("search", help="Search indexed text")
     search_parser.add_argument("query")
     search_parser.add_argument("--limit", type=int, default=5)
@@ -542,7 +578,7 @@ def main():
     args = parser.parse_args()
     index = SemanticIndex()
     if args.command == "index":
-        result = index.index(args.path)
+        result = index.index(args.path, include_office=args.include_office)
     elif args.command == "search":
         result = index.search(args.query, args.limit, args.root, args.rerank)
     else:

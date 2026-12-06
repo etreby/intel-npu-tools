@@ -539,10 +539,12 @@ class FakeReader:
         return self.text
 
 
-def test_documents_are_skipped_without_a_reader(tmp_path: Path):
+def test_images_are_skipped_without_a_reader(tmp_path: Path):
+    """PDF/DOCX/PPTX have built-in extractors; images and XLSX need LiteParse."""
     folder = tmp_path / "docs"
     folder.mkdir()
-    (folder / "scan.pdf").write_bytes(b"%PDF-1.4 fake")
+    (folder / "photo.png").write_bytes(b"fake")
+    (folder / "sheet.xlsx").write_bytes(b"fake")
     (folder / "notes.txt").write_text("apple\n")
     result = build_index(tmp_path / "i.sqlite3").index(str(folder))
     assert result["files_seen"] == 1
@@ -585,7 +587,33 @@ def test_a_failing_document_is_reported_and_does_not_stop_the_run(tmp_path: Path
 def test_large_documents_use_their_own_size_cap(tmp_path: Path):
     folder = tmp_path / "docs"
     folder.mkdir()
-    big = folder / "scan.pdf"
+    big = folder / "scan.png"
     big.write_bytes(b"0" * (semantic.MAX_FILE_BYTES + 1))
-    assert [p.name for p in iter_text_files(folder, documents=True)] == ["scan.pdf"]
+    assert [p.name for p in iter_text_files(folder, documents=True)] == ["scan.png"]
     assert list(iter_text_files(folder)) == []
+
+
+def test_liteparse_is_tried_first_and_the_extractor_is_the_fallback(tmp_path: Path, monkeypatch):
+    """A PDF goes to LiteParse when present; if it fails, the built-in extractor reads it."""
+    from intel_npu_tools import extractors
+
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.pdf").write_bytes(b"%PDF-1.4 fake")
+    (folder / "b.pdf").write_bytes(b"%PDF-1.4 fake")
+    monkeypatch.setattr(extractors.DocumentExtractor, "extract_text",
+                        classmethod(lambda cls, path: [(1, "The engine fallback text.")]))
+    reader = FakeReader(fail={"b.pdf"})
+    result = build_index(tmp_path / "i.sqlite3", document_reader=reader).index(str(folder))
+    assert sorted(reader.calls) == ["a.pdf", "b.pdf"]
+    assert result["files_updated"] == 2, "b.pdf must fall back to the built-in extractor"
+    assert result["documents_read"] == 1
+
+
+def test_office_off_excludes_pdfs_even_with_liteparse(tmp_path: Path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.pdf").write_bytes(b"%PDF-1.4 fake")
+    (folder / "photo.png").write_bytes(b"fake")
+    names = [p.name for p in iter_text_files(folder, include_office=False, documents=True)]
+    assert names == ["photo.png"]
