@@ -26,6 +26,7 @@ optdepends=(
   'grim: screenshots on sway, Hyprland and other wlroots compositors'
   'spectacle: screenshots on KDE Plasma'
   'gnome-screenshot: screenshots on GNOME'
+  'xcb-util-cursor: the desktop windows on X11 sessions (Qt 6.5+ needs it)'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/etreby/intel-npu-tools/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('084b0c13c5169590cd071eda67cd3ca618097b9f8e42799262554fefe716388a')

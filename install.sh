@@ -64,7 +64,7 @@ fi
 mkdir -p "$DATA_DIR" "$HOME/.local/bin" "$HOME/.local/share/applications"
 python3 -m venv "$VENV"
 "$VENV/bin/python" -m pip install --upgrade pip
-"$VENV/bin/python" -m pip install "$PROJECT_DIR"
+"$VENV/bin/python" -m pip install "$PROJECT_DIR[gui]"
 INTEL_NPU_TOOLS_HOME="$DATA_DIR" "$VENV/bin/python" "$PROJECT_DIR/scripts/download-models.py"
 
 for command in intel-npu-info intel-npu-mcp intel-npu-ocr intel-npu-speech intel-npu-search intel-npu-panel; do

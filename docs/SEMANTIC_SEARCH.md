@@ -41,7 +41,7 @@ A directory containing model weights (`.bin`, `.gguf`, `.onnx`, `.pt`, `.pth`, `
 
 ### Documents and scans (optional)
 
-With the `documents` extra installed (`pip install 'intel-arrow-lake-npu-tools[documents]'`), the indexer also reads PDF, DOCX, XLSX, PPTX and image files. [LiteParse](https://github.com/run-llama/liteparse) converts each one to Markdown, keeping headings and tables, and that Markdown is then chunked and embedded on the NPU like any other file. Search results cite line numbers in the extracted Markdown, not page numbers.
+With the `documents` extra installed (`pip install 'intel-npu-tools[documents]'`), the indexer also reads PDF, DOCX, XLSX, PPTX and image files. [LiteParse](https://github.com/run-llama/liteparse) converts each one to Markdown, keeping headings and tables, and that Markdown is then chunked and embedded on the NPU like any other file. Search results cite line numbers in the extracted Markdown, not page numbers.
 
 - Born-digital PDFs use their text layer, so conversion is fast and exact.
 - Scanned pages and images need OCR. Run `lit models pull ocria-nano` once to use LlamaIndex's OCRia-nano-1. It has 8.1M parameters, runs on the CPU, and has separate readers for Latin, CJK, Arabic/Hebrew and about 17 other scripts. Without it, LiteParse uses Tesseract. In testing on a 5-page Arabic scan, OCRia-nano took 0.9 s and Tesseract took 51 s. OCRia-nano kept the reading order better but misread more individual letters. Its weights carry their own licence (a modified Open RAIL-M, free for commercial use only below a revenue threshold), so they are never bundled here; read the licence in the downloaded package.

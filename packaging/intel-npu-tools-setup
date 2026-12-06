@@ -110,7 +110,9 @@ mkdir -p "$DATA_DIR"
 "$VENV/bin/python" -m pip install --upgrade --quiet pip
 # Installed from the copy the package shipped, so this never reaches the
 # network for the toolkit itself — only for its published dependencies.
-"$VENV/bin/python" -m pip install --quiet "$LIBDIR"
+# [gui] brings Qt for the desktop windows; the packages that install this
+# script are the desktop ones, so the windows are always wanted here.
+"$VENV/bin/python" -m pip install --quiet "$LIBDIR[gui]"
 
 DOWNLOAD_ARGUMENTS=()
 $WITH_RERANKER && DOWNLOAD_ARGUMENTS+=(--with-reranker)

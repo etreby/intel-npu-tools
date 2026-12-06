@@ -14,6 +14,9 @@ thread.
 
 from __future__ import annotations
 
+# Imported before Qt so a missing `gui` extra ends with an instruction, not a traceback.
+from . import ui as _ui  # noqa: F401,E402  isort: skip
+
 import html
 import sys
 import tempfile

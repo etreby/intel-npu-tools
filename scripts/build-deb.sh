@@ -30,7 +30,7 @@ Architecture: all
 Maintainer: Mohamed El-Etreby <40498+etreby@users.noreply.github.com>
 Installed-Size: $INSTALLED_SIZE
 Depends: python3 (>= 3.10), python3-venv, ffmpeg, tesseract-ocr, tesseract-ocr-eng, pciutils
-Recommends: tesseract-ocr-ara, wl-clipboard, pipewire-bin, librsvg2-bin
+Recommends: tesseract-ocr-ara, wl-clipboard, pipewire-bin, librsvg2-bin, libxcb-cursor0
 Suggests: kde-spectacle | gnome-screenshot | grim, xclip
 Homepage: https://github.com/etreby/intel-npu-tools
 Description: Local speech, OCR and semantic search on the Intel NPU

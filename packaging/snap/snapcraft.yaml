@@ -23,7 +23,10 @@
 #     writing KDE's kglobalshortcutsrc.
 #
 # So the apps declared below are the ones that work confined today: the MCP
-# server and the command-line tools. The panel is deliberately absent until
+# server and the command-line tools. The part installs the package without its
+# `gui` extra, so Qt (about 250 MB) is not pulled into a snap that has no
+# windows; adding the panel later means adding `python-packages: [".[gui]"]`
+# or the KDE neon content snap, plus the desktop extensions. The panel is deliberately absent until
 # the portal work lands, because shipping a control panel whose screenshot tab
 # cannot capture would be worse than not shipping it.
 name: intel-npu-tools

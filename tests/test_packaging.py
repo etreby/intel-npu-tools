@@ -99,3 +99,18 @@ def test_the_downloader_asks_the_package_where_the_data_lives():
     text = (ROOT / "scripts" / "download-models.py").read_text(encoding="utf-8")
     assert "from intel_npu_tools.config import DATA_DIR" in text
     assert ".local/share" not in text
+
+
+def test_qt_is_an_optional_extra_not_a_core_dependency():
+    """Headless installs (Docker, Snap, servers) must not pull in ~250 MB of Qt."""
+    import tomllib
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert not any("pyside6" in dep.lower() for dep in project["dependencies"])
+    assert any("pyside6" in dep.lower() for dep in project["optional-dependencies"]["gui"])
+
+
+@pytest.mark.parametrize("script", ["install.sh", "packaging/intel-npu-tools-setup"])
+def test_desktop_installers_install_the_gui_extra(script):
+    text = (ROOT / script).read_text(encoding="utf-8")
+    assert "[gui]" in text, f"{script} installs the desktop windows and needs Qt"

@@ -22,11 +22,24 @@
 # Global shortcuts need org.freedesktop.portal.GlobalShortcuts, which KDE and
 # Hyprland implement and GNOME does not yet, in place of writing KDE's
 # kglobalshortcutsrc directly.
+#
+# The windows are Qt 6 (PySide6). Rather than bundling PySide6 wheels, this uses
+# the KDE runtime plus Flathub's PySide BaseApp, which is how Qt for Python apps
+# are built on Flathub: Qt comes from the runtime, PySide6 from the base, and
+# both are shared with every other app that uses them. The base's version must
+# match the runtime's. The panel is the main command; the dictation and OCR
+# windows are `flatpak run --command=intel-npu-speech|intel-npu-ocr ...`.
 app-id: io.github.etreby.IntelNpuTools
-runtime: org.freedesktop.Platform
-runtime-version: '24.08'
-sdk: org.freedesktop.Sdk
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+base: io.qt.PySide.BaseApp
+base-version: '6.11'
 command: intel-npu-panel
+# The base app ships its build tooling; this script, provided by the base,
+# strips what an application does not need at runtime.
+cleanup-commands:
+  - /app/cleanup-BaseApp.sh
 
 finish-args:
   # The NPU. See the note above about why this is not --device=dri.
@@ -66,16 +79,21 @@ modules:
   # manifest needs every wheel listed with its hash — generate that with
   # flatpak-pip-generator rather than maintaining it by hand:
   #
-  #   flatpak-pip-generator --runtime=org.freedesktop.Sdk//24.08 \
+  #   flatpak-pip-generator --runtime=org.kde.Sdk//6.11 \
   #     --output python3-requirements openvino openvino-genai \
-  #     openvino-tokenizers numpy pillow opencv-python-headless 'mcp>=2,<3'
+  #     openvino-tokenizers numpy pillow opencv-python-headless 'mcp>=2,<3' \
+  #     huggingface-hub
   #
-  # That emits python3-requirements.yaml, which is included here.
+  # That emits python3-requirements.yaml, which is included here. Leave PySide6
+  # out of that list: the BaseApp already provides it, and a second copy from a
+  # wheel would carry its own Qt that disagrees with the runtime's.
   - python3-requirements.yaml
 
   - name: intel-npu-tools
     buildsystem: simple
     build-commands:
+      # Plain `.`, not `.[gui]`: the gui extra names the PySide6-Essentials
+      # wheel, and here PySide6 comes from the BaseApp instead.
       - pip3 install --no-index --no-build-isolation --prefix=/app .
       - install -Dm644 packaging/icons/intel-npu-tools.svg
           /app/share/icons/hicolor/scalable/apps/io.github.etreby.IntelNpuTools.svg

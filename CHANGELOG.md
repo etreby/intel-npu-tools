@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The control panel, the dictation app and the screenshot OCR window are rebuilt in Qt 6 (`PySide6-Essentials`, now a dependency) in place of Tkinter.
+- The control panel, the dictation app and the screenshot OCR window are rebuilt in Qt 6 in place of Tkinter. Qt comes from the new optional `gui` extra (`PySide6-Essentials`), which `install.sh` and `intel-npu-tools-setup` install. Docker images and the Snap stay headless, with no Qt. Without Qt the window commands print how to install it instead of a traceback.
   - The panel has a sidebar with Overview, Voice, Screen, Search and Settings, and `Ctrl+1` to `Ctrl+5` jump between them.
   - The old Status text dump is now an Overview page of tiles and badges. "Copy report" still copies the plain-text version.
   - Search results show as cards that open the file when clicked. Indexing reports documents converted and any that failed.
@@ -13,10 +13,11 @@
   - All three windows follow the desktop's light or dark preference. They read it from the XDG desktop portal directly, because pip's Qt build reports Light on a dark KDE Plasma desktop. Settings > Appearance can pin Light or Dark instead (`INTEL_NPU_TOOLS_THEME` overrides it).
   - The panel tests now run on Qt's offscreen platform, so they no longer skip without a display or depend on timing.
   - `scripts/capture-screenshots.sh` renders offscreen and no longer needs `xvfb-run` or `ffmpeg`.
+  - Packaging: the Flatpak manifest moves to the KDE runtime 6.11 with Flathub's `io.qt.PySide.BaseApp` for PySide6, and the `.deb`, RPM and Arch packages recommend `libxcb-cursor` for Qt on X11.
 
 ### Added
 
-- Semantic search can index PDFs, Word, Excel and PowerPoint files, and images (`.pdf .docx .xlsx .pptx .png .jpg .jpeg .tif .tiff .webp .bmp`). Install the optional extra (`pip install 'intel-arrow-lake-npu-tools[documents]'`) to enable it. LiteParse turns each file into Markdown, which is then chunked and embedded on the NPU like any text file. Born-digital PDFs use their own text layer. Scanned pages and images are read by OCRia-nano-1 if you have run `lit models pull ocria-nano`, and by Tesseract otherwise. Without LiteParse, documents are skipped and nothing else changes. Documents have their own 64 MiB size cap and a 300-page limit. A file that fails to convert is listed in `document_failures` and does not stop the run. OCR runs on the CPU: models this small run slower on the NPU, where each inference carries a fixed overhead.
+- Semantic search can index PDFs, Word, Excel and PowerPoint files, and images (`.pdf .docx .xlsx .pptx .png .jpg .jpeg .tif .tiff .webp .bmp`). Install the optional extra (`pip install 'intel-npu-tools[documents]'`) to enable it. LiteParse turns each file into Markdown, which is then chunked and embedded on the NPU like any text file. Born-digital PDFs use their own text layer. Scanned pages and images are read by OCRia-nano-1 if you have run `lit models pull ocria-nano`, and by Tesseract otherwise. Without LiteParse, documents are skipped and nothing else changes. Documents have their own 64 MiB size cap and a 300-page limit. A file that fails to convert is listed in `document_failures` and does not stop the run. OCR runs on the CPU: models this small run slower on the NPU, where each inference carries a fixed overhead.
 
 ### Fixed
 

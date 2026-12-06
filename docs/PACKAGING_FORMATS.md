@@ -81,6 +81,18 @@ What it cannot do is the desktop half — screenshots, clipboard, the control
 panel, global shortcuts. That is not a limitation to work around; it is the
 correct division.
 
+## Qt and the `gui` extra
+
+The desktop windows are Qt 6, through PySide6, and Qt is the optional `gui`
+extra rather than a core dependency. The formats that ship windows install it
+(`install.sh` and `intel-npu-tools-setup`, which every native package runs, use
+`.[gui]`). The headless ones (Docker and the Snap) install the plain package
+and carry no Qt. The Flatpak is the exception in the other direction: it takes
+PySide6 from Flathub's `io.qt.PySide.BaseApp` on the KDE runtime, so it installs
+the plain package too and gets Qt from the platform. Native packages recommend
+the one system library Qt's wheel does not bundle, `libxcb-cursor`, which X11
+sessions need; Wayland sessions do not.
+
 ## Flatpak — possible, but it is a rewrite
 
 Two problems, one soluble and one a real cost.

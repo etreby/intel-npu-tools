@@ -84,6 +84,13 @@ Recommends:     librsvg2-tools
 %endif
 
 Recommends:     wl-clipboard
+# Qt's X11 platform plugin needs it since Qt 6.5; Wayland sessions do not. The
+# Qt libraries themselves come from the PySide6 wheel in the user's venv.
+%if 0%{?suse_version}
+Recommends:     libxcb-cursor0
+%else
+Recommends:     xcb-util-cursor
+%endif
 
 Suggests:       gnome-screenshot
 %if ! 0%{?rhel}
